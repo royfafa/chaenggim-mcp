@@ -788,14 +788,13 @@ def run_all(args: dict) -> dict:
 _TEXT_PROP = {
     "type": "string",
     "description": (
-        "안내문·공고문 원문(텍스트). 유치원·어린이집 알림장(키즈노트), "
-        "초등학교 가정통신문(e알리미·하이클래스)도 그대로 넣으면 됩니다. "
-        "PDF/이미지는 텍스트로 변환해 넣습니다."
+        "안내문·공고문 원문 텍스트. 유치원·어린이집 알림장, "
+        "초등학교 가정통신문, 공고문을 지원합니다."
     ),
 }
 _BASE_PROP = {
     "type": "string",
-    "description": "D-day 계산 기준일 YYYY-MM-DD. 같은 입력이면 같은 결과가 나오도록 명시합니다.",
+    "description": "D-day 계산 기준일(YYYY-MM-DD 형식).",
     "examples": ["2026-12-01"],
 }
 
@@ -804,10 +803,9 @@ TOOLS = [
         "name": "analyze_notice",
         "title": "원샷 안내문 정리",
         "description": (
-            "안내문 원문 하나로 요약·일정·마감·체크리스트·긴급 할 일(D-0~D-3)·구글 캘린더 링크를 "
-            "한 번에 돌려줍니다(응답 2,000자 이내). 먼저 이 도구 하나만 불러도 됩니다. "
-            "links:false로 캘린더 링크를 빼고, kakao:true로 카톡 붙여넣기 문구를 넣을 수 있습니다. "
-            "같은 문서·같은 base_date→같은 지문. 상세가 필요하면 extract_deadlines·build_checklist를 이어서 부르세요."
+            "안내문 원문에서 요약·일정·마감·체크리스트·긴급 할 일(D-0~D-3)·구글 캘린더 링크를 "
+            "추출해 2,000자 이내 JSON으로 반환합니다. "
+            "links·kakao 옵션으로 캘린더 링크와 카톡 공유 문구 포함 여부를 선택할 수 있습니다."
         ),
         "inputSchema": {
             "type": "object",
@@ -864,7 +862,7 @@ TOOLS = [
                 "base_date": _BASE_PROP,
                 "analysis": {
                     "type": "object",
-                    "description": "parse_notice 결과를 그대로 넘기면 재해석 없이 이어서 처리합니다(선택)",
+                    "description": "parse_notice 결과 객체(선택).",
                 },
             },
             "anyOf": [{"required": ["text"]}, {"required": ["analysis"]}],
@@ -896,11 +894,10 @@ TOOLS = [
         "name": "export_ics_calendar",
         "title": "캘린더 링크·카톡 요약 내보내기",
         "description": (
-            "추출한 일정으로 구글 캘린더에 바로 담는 링크(google_links), 카카오톡에 붙여넣을 "
-            "요약 문구(kakao_text), 캘린더 파일 이름(filename)을 돌려줍니다. "
-            "기본 응답에는 ICS 원문을 넣지 않습니다(길어서 도구 응답이 잘리기 때문). "
-            "캘린더 파일 원문이 필요하면 ics:\"compact\"(경량) 또는 ics:\"full\"(근거 인용 포함)로 호출하세요. "
-            "여러 날 기간 일정은 시작일부터 마지막 날까지 걸치게 담고, 같은 입력이면 ICS 바이트까지 동일합니다."
+            "추출한 일정으로 구글 캘린더 링크(google_links), 카카오톡 요약 문구(kakao_text), "
+            "캘린더 파일 이름(filename)을 반환합니다. "
+            "ics 옵션('none', 'compact', 'full')에 따라 ICS 원문 포함 여부를 결정하며, "
+            "여러 날 기간 일정은 시작일부터 마지막 날까지 포함합니다."
         ),
         "inputSchema": {
             "type": "object",
@@ -926,11 +923,9 @@ TOOLS = [
         "name": "diff_notices",
         "title": "이전 안내문과 바뀐 점 비교",
         "description": (
-            "같은 행사·학급의 이전 안내문(old_text)과 새 안내문(new_text)을 비교해 "
-            "일정 추가·삭제·날짜/시간 변경, 납부 금액 변경, 준비물·제출서류 추가·삭제를 "
-            "구조화 JSON과 한 줄 요약(summary)으로 돌려줍니다. "
-            "'지난번 알림장에서 뭐가 바뀌었어?'처럼 두 문서를 비교할 때 사용하세요. "
-            "두 문서 모두 base_date(기본 오늘) 기준으로 해석합니다."
+            "이전 안내문(old_text)과 새 안내문(new_text)을 비교해 "
+            "일정 추가·삭제·날짜/시간 변경, 납부 금액 변경, 장소·유의사항·준비물·제출서류 증감을 "
+            "구조화 JSON과 한 줄 요약(summary)으로 반환합니다."
         ),
         "inputSchema": {
             "type": "object",

@@ -35,12 +35,9 @@ LATEST_PROTOCOL = "2025-06-18"
 MAX_BODY_BYTES = 1024 * 1024
 SERVER_INFO = {"name": "chaenggim", "title": "챙김 — 안내문 정리 MCP", "version": __version__}
 INSTRUCTIONS = (
-    "한국어 안내문·공고문 원문을 넣으면 일정·마감(D-day)·준비물·제출서류·납부를 정리합니다. "
-    "유치원·어린이집 알림장(키즈노트), 초등학교 가정통신문(e알리미·하이클래스)까지 모두 지원하며, "
-    "기준일(base_date, YYYY-MM-DD)을 반드시 넘기면 같은 문서는 몇 번을 실행해도 같은 결과(지문)가 나옵니다. "
-    "보통은 analyze_notice 하나로 요약·일정·마감·체크리스트·긴급 할 일·캘린더 링크를 한 번에 받고, "
-    "상세가 필요하면 parse_notice → extract_deadlines → build_checklist → export_ics_calendar 순서로 이어 쓰면 됩니다. "
-    "이전 안내문과 바뀐 점은 old_text·new_text를 diff_notices로 넘겨 비교합니다."
+    "한국어 안내문·공고문 원문에서 일정·마감(D-day)·준비물·제출서류·납부·장소를 추출해 "
+    "구조화 JSON과 캘린더(.ics·구글 캘린더 링크)로 반환하는 도구 모음입니다. "
+    "유치원·어린이집 알림장, 초등학교 가정통신문, 공모전 요강, 지원사업 공고, 아파트 관리공고를 지원합니다."
 )
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
