@@ -7,11 +7,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # 표준 라이브러리만 사용 → pip install 없음(빌드 실패 지점 최소화)
-COPY chaenggim ./chaenggim
-COPY samples ./samples
+COPY --chown=10001:10001 chaenggim ./chaenggim
+COPY --chown=10001:10001 samples ./samples
 
-RUN useradd -m -u 10001 appuser && chown -R appuser:appuser /app
-USER appuser
+# 비root(숫자 UID) 실행 — 이미지에 계정 도구가 없어도 빌드가 깨지지 않는다
+USER 10001:10001
 
 EXPOSE 8000
 
