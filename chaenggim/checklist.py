@@ -8,7 +8,7 @@ from . import util
 from . import dates as D
 from .extract import PAY_AUTO_KW, PAY_MANUAL_KW
 
-CAT_ORDER = {"서류": 0, "납부": 1, "일정": 2, "준비물": 3, "복장": 4, "확인": 5}
+CAT_ORDER = {"서류": 0, "신청": 1, "납부": 2, "일정": 3, "준비물": 4, "복장": 5, "확인": 6}
 
 NOTE_PAY_AUTO = "출금일 전 계좌 잔액 확인"
 NOTE_PAY_MANUAL = "입금 후 확인증 보관"
@@ -49,7 +49,7 @@ def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
     base = dt.date.fromisoformat(base_date)
 
     sub = _earliest(events, ("submission",))
-    app = _earliest(events, ("application",))
+    app = _earliest(events, ("application", "change"))
     pay = _earliest(events, ("payment",))
     happening = _earliest(events, ("event", "ceremony"))
     last = max(events, key=_due_key) if events else None
@@ -85,6 +85,22 @@ def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
                 "source": it["source"],
             }
         )
+
+    for ev in events:
+        if ev["kind"] in ("application", "change"):
+            # '방과후 수강 신청'·'하원 시간 변경'처럼 사용자가 직접 해야 하는 신청·변경 마감도 할 일로 세운다.
+            rows.append(
+                {
+                    "label": f"{ev['label']} 마감 확인",
+                    "category": "신청",
+                    "required": True,
+                    "due": ev["end"],
+                    "due_time": ev["end_time"] or ev["start_time"],
+                    "due_source": ev["label"],
+                    "note": ev["kind_label"],
+                    "source": ev["source"],
+                }
+            )
 
     for ev in events:
         if ev["kind"] in ("event", "ceremony", "result", "review"):

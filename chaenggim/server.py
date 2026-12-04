@@ -35,7 +35,8 @@ INSTRUCTIONS = (
     "한국어 안내문·공고문 원문을 넣으면 일정·마감(D-day)·준비물·제출서류·납부를 정리합니다. "
     "유치원·어린이집 알림장(키즈노트), 초등학교 가정통신문(e알리미·하이클래스)까지 모두 지원하며, "
     "기준일(base_date, YYYY-MM-DD)을 반드시 넘기면 같은 문서는 몇 번을 실행해도 같은 결과(지문)가 나옵니다. "
-    "도구는 parse_notice → extract_deadlines → build_checklist → export_ics_calendar 순서로 이어 쓸 수 있습니다."
+    "도구는 parse_notice → extract_deadlines → build_checklist → export_ics_calendar 순서로 이어 쓸 수 있고, "
+    "이전 안내문과 바뀐 점은 old_text·new_text를 diff_notices로 넘겨 비교합니다."
 )
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -90,7 +91,8 @@ def handle_rpc(msg) -> dict | None:
             args = {}
         result = tools.call_tool(str(name) if name else "", args)
         return _result(msg_id, {
-            "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
+            # 도구 응답은 들여쓰기 없이 직렬화한다(같은 내용을 더 짧게 전달해 잘림을 막는다).
+            "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, separators=(",", ":"))}],
             "structuredContent": result,
             "isError": not bool(result.get("ok", False)),
         })

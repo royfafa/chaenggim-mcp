@@ -1,0 +1,228 @@
+"""이전 안내문 · 새 안내문 비교(diff_notices).
+
+두 안내문을 각각 해석한 뒤 다음을 비교한다.
+- 일정: 추가 / 삭제 / 날짜·시간 변경 (같은 일정인데 날짜만 바뀐 경우도 '변경'으로 묶는다)
+- 납부: 금액 변경 / 항목 추가·삭제
+- 준비물·복장: 추가 / 삭제
+- 제출서류: 추가 / 삭제
+
+같은 두 문서를 넣으면 언제 실행해도 같은 결과가 나온다(무작위·현재시각 미사용).
+표준 라이브러리(difflib 포함)만 쓴다.
+"""
+
+from __future__ import annotations
+
+import difflib
+import re
+
+from . import util
+
+FUZZY_MIN = 0.75
+KIND_BONUS = 0.15
+
+
+def _norm_label(s: str) -> str:
+    return re.sub(r"[^0-9A-Za-z가-힣]", "", s or "")
+
+
+def _pay_key(label: str) -> str:
+    """금액 표기를 걷어낸 납부 항목 이름. '보육료 320,000원' → '보육료'."""
+    s = re.sub(r"[0-9][0-9,\s]*(?:만\s*)?원", "", label or "")
+    s = re.sub(r"20\d{2}[.\s]*\d{1,2}[.\s]*\d{1,2}", "", s)
+    return _norm_label(s)
+
+
+def _match_events(old: list[dict], new: list[dict]) -> tuple[list[tuple[int, int]], list[int], list[int]]:
+    pairs: list[tuple[int, int]] = []
+    used_old: set[int] = set()
+    used_new: set[int] = set()
+
+    # 1) 이름이 같은 일정 먼저
+    for i, o in enumerate(old):
+        key = _norm_label(o["label"])
+        for j, n in enumerate(new):
+            if j in used_new:
+                continue
+            if _norm_label(n["label"]) == key:
+                pairs.append((i, j))
+                used_old.add(i)
+                used_new.add(j)
+                break
+
+    # 2) 이름이 조금 달라도 같은 일정으로 볼 수 있으면(날짜만 바뀐 경우) 변경으로 묶는다
+    for i, o in enumerate(old):
+        if i in used_old:
+            continue
+        best_j, best_ratio = None, 0.0
+        for j, n in enumerate(new):
+            if j in used_new:
+                continue
+            ratio = difflib.SequenceMatcher(None, _norm_label(o["label"]), _norm_label(n["label"])).ratio()
+            if o["kind"] == n["kind"]:
+                ratio += KIND_BONUS
+            if ratio > best_ratio:
+                best_j, best_ratio = j, ratio
+        if best_j is not None and best_ratio >= FUZZY_MIN:
+            pairs.append((i, best_j))
+            used_old.add(i)
+            used_new.add(best_j)
+
+    pairs.sort()
+    left_old = [i for i in range(len(old)) if i not in used_old]
+    left_new = [j for j in range(len(new)) if j not in used_new]
+    return pairs, left_old, left_new
+
+
+def _event_row(ev: dict) -> dict:
+    row = {"label": ev["label"], "kind": ev["kind_label"], "when": util.when_text(ev)}
+    if ev["is_deadline"]:
+        row["deadline"] = True
+    return row
+
+
+def _event_changes(o: dict, n: dict) -> list[str]:
+    changes: list[str] = []
+    if o["start"] != n["start"]:
+        changes.append(f"날짜 {o['start']} → {n['start']}")
+    elif o["end"] != n["end"]:
+        changes.append(f"종료일 {o['end']} → {n['end']}")
+    if (o["start_time"], o["end_time"]) != (n["start_time"], n["end_time"]):
+        before = o["start_time"] or "시간없음"
+        if o["end_time"] and o["end_time"] != o["start_time"]:
+            before += f"~{o['end_time']}"
+        after = n["start_time"] or "시간없음"
+        if n["end_time"] and n["end_time"] != n["start_time"]:
+            after += f"~{n['end_time']}"
+        changes.append(f"시간 {before} → {after}")
+    if o["kind"] != n["kind"]:
+        changes.append(f"종류 {o['kind_label']} → {n['kind_label']}")
+    if o["is_deadline"] != n["is_deadline"]:
+        changes.append("마감 표시 " + ("생김" if n["is_deadline"] else "없어짐"))
+    return changes
+
+
+def _items_of(document: dict, category: str) -> list[dict]:
+    return [it for it in document["items"] if it["category"] == category]
+
+
+def _compare_items(old: list[dict], new: list[dict], key) -> dict:
+    old_map: dict[str, dict] = {}
+    new_map: dict[str, dict] = {}
+    for it in old:
+        old_map.setdefault(key(it["label"]), it)
+    for it in new:
+        new_map.setdefault(key(it["label"]), it)
+    added = [new_map[k]["label"] for k in new_map if k not in old_map]
+    removed = [old_map[k]["label"] for k in old_map if k not in new_map]
+    return {"added": added, "removed": removed}
+
+
+def _compare_amounts(old: list[dict], new: list[dict]) -> dict:
+    old_map: dict[str, dict] = {}
+    new_map: dict[str, dict] = {}
+    for it in old:
+        old_map.setdefault(_pay_key(it["label"]), it)
+    for it in new:
+        new_map.setdefault(_pay_key(it["label"]), it)
+    changed, added, removed = [], [], []
+    for k, n in new_map.items():
+        o = old_map.get(k)
+        if o is None:
+            added.append(n["label"])
+            continue
+        if (o.get("amount"), o.get("pay_method")) != (n.get("amount"), n.get("pay_method")):
+            row = {"label": _pay_name(n["label"]), "before": _money(o.get("amount")), "after": _money(n.get("amount"))}
+            if (o.get("pay_method") or None) != (n.get("pay_method") or None):
+                row["method"] = f"{_method_kr(o.get('pay_method'))} → {_method_kr(n.get('pay_method'))}"
+            changed.append(row)
+    for k, o in old_map.items():
+        if k not in new_map:
+            removed.append(o["label"])
+    return {"changed": changed, "added": added, "removed": removed}
+
+
+def _money(amount) -> str:
+    return f"{amount:,}원" if isinstance(amount, int) else "-"
+
+
+def _pay_name(label: str) -> str:
+    """'12월 보육료 320,000원' → '12월 보육료'. 금액은 before/after로 따로 보여 준다."""
+    s = re.sub(r"[0-9][0-9,\s]*(?:만\s*)?원", "", label or "")
+    return re.sub(r"\s{2,}", " ", s).strip() or (label or "납부")
+
+
+def _method_kr(method) -> str:
+    return {"auto": "자동 출금", "manual": "직접 입금"}.get(method, "표기 없음")
+
+
+def _summary(events_changed: list[dict], events_added: list[dict], events_removed: list[dict],
+             payments: dict, supplies: dict, documents: dict) -> str:
+    lines: list[str] = []
+    if events_added:
+        lines.append("일정 추가 " + ", ".join(e["label"] for e in events_added[:3]))
+    if events_removed:
+        lines.append("일정 삭제 " + ", ".join(e["label"] for e in events_removed[:3]))
+    for ev in events_changed[:3]:
+        lines.append(f"일정 변경 {ev['label']}({', '.join(ev['changes'])})")
+    for pay in payments["changed"][:3]:
+        extra = f" · {pay['method']}" if pay.get("method") else ""
+        lines.append(f"납부 변경 {pay['label']} {pay['before']} → {pay['after']}{extra}")
+    if payments["added"]:
+        lines.append("납부 추가 " + ", ".join(payments["added"][:3]))
+    if payments["removed"]:
+        lines.append("납부 삭제 " + ", ".join(payments["removed"][:3]))
+    if supplies["added"]:
+        lines.append("준비물 추가 " + ", ".join(supplies["added"][:4]))
+    if supplies["removed"]:
+        lines.append("준비물 삭제 " + ", ".join(supplies["removed"][:4]))
+    if documents["added"]:
+        lines.append("서류 추가 " + ", ".join(documents["added"][:4]))
+    if documents["removed"]:
+        lines.append("서류 삭제 " + ", ".join(documents["removed"][:4]))
+    if not lines:
+        return "두 안내문에서 챙길 일정·납부·준비물·서류 변경을 찾지 못했습니다."
+    count = (
+        len(events_added) + len(events_removed) + len(events_changed)
+        + len(payments["changed"]) + len(payments["added"]) + len(payments["removed"])
+        + len(supplies["added"]) + len(supplies["removed"])
+        + len(documents["added"]) + len(documents["removed"])
+    )
+    return f"달라진 점 {count}가지 — " + " / ".join(lines)
+
+
+def compare(old_doc: dict, new_doc: dict) -> dict:
+    old_events, new_events = old_doc["deadlines"], new_doc["deadlines"]
+    pairs, left_old, left_new = _match_events(old_events, new_events)
+
+    changed = []
+    for i, j in pairs:
+        changes = _event_changes(old_events[i], new_events[j])
+        if changes:
+            changed.append({"label": new_events[j]["label"], "changes": changes})
+    added = [_event_row(new_events[j]) for j in left_new]
+    removed = [_event_row(old_events[i]) for i in left_old]
+
+    payments = _compare_amounts(_items_of(old_doc, "납부"), _items_of(new_doc, "납부"))
+    supplies = _compare_items(
+        [it for it in old_doc["items"] if it["category"] in ("준비물", "복장")],
+        [it for it in new_doc["items"] if it["category"] in ("준비물", "복장")],
+        _norm_label,
+    )
+    documents = _compare_items(_items_of(old_doc, "서류"), _items_of(new_doc, "서류"), _norm_label)
+
+    count = (
+        len(added) + len(removed) + len(changed)
+        + len(payments["changed"]) + len(payments["added"]) + len(payments["removed"])
+        + len(supplies["added"]) + len(supplies["removed"])
+        + len(documents["added"]) + len(documents["removed"])
+    )
+    return {
+        "change_count": count,
+        "summary": _summary(changed, added, removed, payments, supplies, documents),
+        "events": {"added": added, "removed": removed, "changed": changed},
+        "payments": payments,
+        "supplies": supplies,
+        "documents": documents,
+        "same_event_count": len(pairs) - len(changed),
+        "titles": {"before": old_doc["document"]["title"], "after": new_doc["document"]["title"]},
+    }

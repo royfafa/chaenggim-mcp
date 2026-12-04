@@ -14,6 +14,7 @@ from .dates import DATE_RE, RANGE_GAP, SENTENCE_PUNCT
 
 KIND_ORDER = {
     "application": 0,
+    "change": 0.5,
     "submission": 1,
     "payment": 2,
     "review": 3,
@@ -28,6 +29,7 @@ KIND_ORDER = {
 
 KIND_LABEL = {
     "application": "신청·접수",
+    "change": "변경",
     "submission": "제출·마감",
     "payment": "납부",
     "review": "심사",
@@ -49,16 +51,21 @@ KIND_RULES = [
         ),
     ),
     ("application", ("신청", "접수", "응모")),
+    # '하원 시간 변경: 12/9 16:00까지'처럼 신청·제출 글자 없이 변경만 적힌 줄도
+    # 지켜야 하는 마감(변경 신청 마감)으로 본다.
+    ("change", ("변경",)),
     ("submission", ("제출", "마감", "기한", "회신", "동의서 제출")),
     ("result", ("발표", "합격", "선정 결과", "당선")),
     ("review", ("심사", "평가", "심의")),
     ("ceremony", ("시상식", "시상", "입학식", "수료식", "졸업식")),
-    ("briefing", ("설명회", "오리엔테이션", "간담회", "학부모총회", "학부모회", "상담 주간")),
+    ("briefing", ("설명회", "오리엔테이션", "간담회", "학부모총회", "학부모회")),
     (
         "event",
         (
             "현장학습", "현장체험학습", "교외체험학습", "체험학습", "수련회", "수학여행",
             "행사", "체험", "견학", "소풍", "운동회", "축제", "발표회", "재량휴업", "개최",
+            # '학부모 상담 주간'은 설명회보다 행사로 보는 것이 자연스럽다.
+            "상담 주간", "상담주간",
         ),
     ),
     ("class", ("수업", "개강", "등원", "하원", "등교", "하교", "방과후", "돌봄", "보강")),
@@ -344,7 +351,7 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
                     "all_day": start_t is None,
                     "weekday": D.weekday_of(dt.date.fromisoformat(start_date)),
                     "stated_weekday": a["stated_weekday"],
-                    "is_deadline": kind in ("application", "submission", "payment")
+                    "is_deadline": kind in ("application", "change", "submission", "payment")
                     or "마감" in left,
                     "source": {"line": a["line"], "quote": util.quote(line)},
                     "assumptions": (

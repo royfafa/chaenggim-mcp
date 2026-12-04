@@ -183,6 +183,130 @@ def checks_s5(r):
 
 CHECKERS = {"s1": checks_s1, "s2": checks_s2, "s3": checsk_s3, "s4": checks_s4, "s5": checks_s5}
 
+# --- v1.2 신규 기능 검증용 문서 -------------------------------------------------
+# s4(어린이집 알림장)를 '수정 알림장'으로 바꿔 diff_notices를 확인한다.
+DIFF_NEW = """[키즈노트] ○○어린이집 2026년 12월 2주차 알림장 (수정 안내)
+
+햇살반 학부모님, 안녕하세요.
+이번 주 가을 견학과 제출 서류, 하원 변경 신청을 아래와 같이 안내드립니다.
+
+1. 견학 일정: 2026. 12. 11.(금) 10:00 ~ 15:00
+2. 견학 장소: 수원 어린이생태체험관 (집결: 어린이집 앞 주차장 09:10)
+3. 대상: 햇살반 원아 18명
+4. 준비물: 도시락, 물통, 여벌옷 1벌, 낮잠이불
+5. 복장: 활동하기 편한 긴팔·긴바지, 운동화
+6. 제출서류: 견학 참가 동의서 1부, 투약의뢰서 1부, 알레르기 조사서 1부, 비상연락처 확인서 1부
+7. 제출 기한: 2026. 12. 8.(화) 16:00까지 담임 선생님께 제출
+8. 하원 변경 신청: 2026. 12. 10.(목) 17:00까지 키즈노트로 신청
+9. 납부 기한: 2026. 12. 5.(토) 10:00 자동이체 출금
+10. 12월 보육료: 350,000원 (자동이체)
+11. 주의사항
+   - 투약의뢰서 없이 약을 보내면 투약할 수 없습니다.
+   - 하원 시간 변경은 당일 오전 10시까지 알려 주세요.
+   - 견학 당일 우천 시 일정이 12. 17.(목)로 순연됩니다.
+12. 문의: 햇살반 담임 031-000-0000
+
+○○어린이집 원장
+"""
+
+# '신청' 없이 '변경'만 있는 줄 + '학부모 상담 주간' 분류 확인용
+CHANGE_TEXT = """[키즈노트] ○○어린이집 알림장
+
+하원 시간 변경: 12. 9.(수) 16:00까지 키즈노트로 알려 주세요.
+학부모 상담 주간: 2026. 12. 15.(화) ~ 12. 19.(토)
+"""
+
+TOOL_NAMES = ["parse_notice", "extract_deadlines", "build_checklist", "export_ics_calendar"]
+SIZE_LIMIT = 2000
+DIFF_SIZE_LIMIT = 1200
+
+
+def tool_sizes() -> list[list]:
+    """샘플별·도구별 응답 길이(JSON 글자 수). 에이전트에게 돌아가는 값 그대로 잰다."""
+    rows = []
+    for sid, fname, _label in SAMPLES:
+        text = read(fname)
+        sizes = {}
+        for name in TOOL_NAMES:
+            res = tools.call_tool(name, {"text": text, "base_date": BASE})
+            sizes[name] = len(json.dumps(res, ensure_ascii=False))
+        rows.append([sid, sizes])
+    return rows
+
+
+def extra_checks() -> tuple[list[tuple[str, bool]], list[list]]:
+    checks: list[tuple[str, bool]] = []
+    s4_text = read(SAMPLES[3][1])
+    s5_text = read(SAMPLES[4][1])
+
+    # 1) 문장 인식 보완
+    ex = tools.call_tool("extract_deadlines", {"text": CHANGE_TEXT, "base_date": BASE})
+    ch = find_event(ex, "하원")
+    week = find_event(ex, "상담 주간")
+    checks.append(("'하원 시간 변경'(신청 글자 없음)을 변경·마감으로 인식",
+                   bool(ch) and ch["kind"] == "변경" and ch.get("deadline") is True))
+    checks.append(("'하원 시간 변경' D-day = D-8 (12/9 16:00)", bool(ch) and ch["d_day"] == "D-8"))
+    checks.append(("'학부모 상담 주간' kind = 행사(설명회 아님)", bool(week) and week["kind"] == "행사"))
+    cl_ex = tools.call_tool("build_checklist", {"text": CHANGE_TEXT, "base_date": BASE})
+    checks.append(("'변경' 마감이 체크리스트 기한으로 배정됨",
+                   any(it.get("due") == "12/09 16:00" for it in cl_ex.get("items", []))))
+
+    # 2) diff_notices — 바뀐 점 찾기
+    d = tools.call_tool("diff_notices", {"old_text": s4_text, "new_text": DIFF_NEW, "base_date": BASE})
+    changed = {c["label"]: c["changes"] for c in d["events"]["changed"]}
+    checks.append(("diff: 구조화 JSON 반환(ok)", d.get("ok") is True))
+    checks.append(("diff: 견학 날짜 변경 12/10 → 12/11",
+                   any("2026-12-10 → 2026-12-11" in c for c in changed.get("견학 일정", []))))
+    checks.append(("diff: 견학 시간 변경 09:30~14:00 → 10:00~15:00",
+                   any("09:30~14:00 → 10:00~15:00" in c for c in changed.get("견학 일정", []))))
+    checks.append(("diff: 하원 변경 신청 날짜 변경 12/11 → 12/10",
+                   any("2026-12-11 → 2026-12-10" in c for c in changed.get("하원 변경 신청", []))))
+    pay = d["payments"]["changed"]
+    checks.append(("diff: 보육료 320,000원 → 350,000원",
+                   len(pay) == 1 and pay[0]["before"] == "320,000원" and pay[0]["after"] == "350,000원"))
+    checks.append(("diff: 준비물 '개인 우비' 삭제", "개인 우비" in d["supplies"]["removed"]))
+    checks.append(("diff: 서류 '비상연락처 확인서' 추가",
+                   any("비상연락처" in x for x in d["documents"]["added"])))
+    checks.append(("diff: 변경 5가지 집계", d["change_count"] == 5))
+    checks.append(("diff: 한 줄 요약 문구", d["summary"].startswith("달라진 점 5가지")))
+    checks.append(("diff: 응답 길이 <= %d자" % DIFF_SIZE_LIMIT,
+                   len(json.dumps(d, ensure_ascii=False)) <= DIFF_SIZE_LIMIT))
+
+    # 3) diff_notices — 같은 문서면 변경 0건, 재실행 동일
+    same = [tools.call_tool("diff_notices", {"old_text": s4_text, "new_text": s4_text, "base_date": BASE})
+            for _ in range(3)]
+    checks.append(("diff: 같은 문서 비교 → 변경 0건", same[0]["change_count"] == 0))
+    checks.append(("diff: 3회 재실행 결과(지문) 동일", len({x["fingerprint"] for x in same}) == 1))
+
+    # 4) 도구 응답 경량화(잘림 해결)
+    rows = tool_sizes()
+    over = [f"{sid}:{name} {sizes[name]:,}자" for sid, sizes in rows for name in TOOL_NAMES
+            if sizes[name] > SIZE_LIMIT]
+    checks.append((f"모든 도구 응답 <= {SIZE_LIMIT:,}자 (샘플 5종 × 도구 4종)", not over))
+    no_source = all(
+        '"source": ' not in json.dumps(tools.call_tool(name, {"text": s5_text, "base_date": BASE}), ensure_ascii=False)
+        for name in TOOL_NAMES
+    )
+    checks.append(("경량 응답에 근거 인용문(source) 미포함", no_source))
+
+    # 5) 캘린더 내보내기 모드
+    default = tools.call_tool("export_ics_calendar", {"text": s5_text, "base_date": BASE})
+    checks.append(("export 기본: ICS 원문 미포함(ics_hint만)",
+                   "ics" not in default and "ics_hint" in default))
+    checks.append(("export 기본: 구글 링크 5건·카톡 문구 포함",
+                   len(default["google_links"]) == 5 and "📌" in default["kakao_text"]))
+    comp = tools.call_tool("export_ics_calendar", {"text": s5_text, "base_date": BASE, "ics": "compact"})
+    comp2 = tools.call_tool("export_ics_calendar", {"text": s5_text, "base_date": BASE, "ics": "compact"})
+    full = tools.call_tool("export_ics_calendar", {"text": s5_text, "base_date": BASE, "ics": "full"})
+    ics_chk = validate_ics(comp["ics"])
+    checks.append(("export compact: VEVENT 5건·필수 속성·폴딩 정상",
+                   ics_chk["events"] == 5 and ics_chk["complete"] == 5 and ics_chk["fold_ok"] and ics_chk["crlf"]))
+    checks.append(("export compact: 알림(VALARM) 없이 경량", "VALARM" not in comp["ics"]))
+    checks.append(("export compact: 재실행 바이트 동일", comp["ics"] == comp2["ics"]))
+    checks.append(("export full: 근거 인용 포함", "근거:" in full["ics"]))
+    checks.append(("export compact < full 길이", len(comp["ics"]) < len(full["ics"])))
+    return checks, rows
+
 
 def run_sample(sid: str, fname: str):
     text = read(fname)
@@ -232,6 +356,16 @@ def validate_ics(ics: str) -> dict:
     }
 
 
+def _jsonrpc_post(port: int, payload: dict) -> dict:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/mcp",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
 def http_smoke() -> dict:
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
     port = httpd.server_address[1]
@@ -248,13 +382,12 @@ def http_smoke() -> dict:
         )
         with urllib.request.urlopen(req, timeout=15) as r:
             analysis = json.load(r)
-        req2 = urllib.request.Request(
-            f"http://127.0.0.1:{port}/mcp",
-            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req2, timeout=10) as r:
-            tlist = json.load(r)
+        tlist = _jsonrpc_post(port, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        diff_call = _jsonrpc_post(port, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "diff_notices",
+                       "arguments": {"old_text": read(SAMPLES[3][1]), "new_text": DIFF_NEW, "base_date": BASE}},
+        })
     finally:
         httpd.shutdown()
     return {
@@ -262,6 +395,7 @@ def http_smoke() -> dict:
         "analyze_ok": bool(analysis.get("ok")),
         "fingerprint": analysis.get("fingerprint"),
         "tools": len(tlist.get("result", {}).get("tools", [])),
+        "diff_ok": bool(diff_call.get("result", {}).get("structuredContent", {}).get("ok")),
     }
 
 
@@ -409,7 +543,11 @@ def main() -> int:
     smoke = mcp_smoke()
     all_ok &= all([smoke["init_ok"], smoke["call_ok"], smoke["fp_match"], smoke["unknown_tool_error"]])
     web = http_smoke()
-    all_ok &= web["health_ok"] and web["analyze_ok"] and web["tools"] == 4
+    all_ok &= web["health_ok"] and web["analyze_ok"] and web["tools"] == 5 and web["diff_ok"]
+
+    extra, size_rows = extra_checks()
+    extra_passed = sum(1 for _, ok in extra if ok)
+    all_ok &= extra_passed == len(extra)
 
     lines = lines[:6] + [
         "## 요약",
@@ -421,10 +559,27 @@ def main() -> int:
         for sid, label, fp, ev, hd, cl, chk, ident in rows
     ] + detail + [
         "",
+        "## v1.2 신규 기능 검증(문장 인식·diff_notices·응답 경량화)",
+        "",
+        "| 검증 항목 | 결과 |",
+        "| --- | --- |",
+    ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in extra] + [
+        "",
+        "## 도구 응답 길이(에이전트에게 돌아가는 JSON, 글자 수)",
+        "",
+        "| 샘플 | " + " | ".join(TOOL_NAMES) + " |",
+        "| --- | " + " | ".join("---" for _ in TOOL_NAMES) + " |",
+    ] + [
+        f"| {sid} | " + " | ".join(f"{sizes[n]:,}" for n in TOOL_NAMES) + " |"
+        for sid, sizes in size_rows
+    ] + [
+        "",
+        f"- 상한: 도구 1회당 {SIZE_LIMIT:,}자·diff_notices {DIFF_SIZE_LIMIT:,}자 (v1.1은 최대 6,992자로 중간 잘림 발생)",
+        "",
         "## MCP 프로토콜 stdio 왕복",
         "",
         f"- initialize → serverInfo.name = chaenggim: {'✅' if smoke['init_ok'] else '❌'}",
-        f"- tools/list → {', '.join(smoke['tools'])} ({'✅ 4종' if len(smoke['tools']) == 4 else '❌'})",
+        f"- tools/list → {', '.join(smoke['tools'])} ({'✅ 5종' if len(smoke['tools']) == 5 else '❌'})",
         f"- tools/call parse_notice → isError=false: {'✅' if smoke['call_ok'] else '❌'}",
         f"- 같은 입력의 지문이 직접 호출과 동일: {'✅' if smoke['fp_match'] else '❌'}",
         f"- 없는 도구 호출 → isError=true(죽지 않음): {'✅' if smoke['unknown_tool_error'] else '❌'}",
@@ -432,7 +587,8 @@ def main() -> int:
         "## HTTP 운영 엔드포인트(빌더 배포 형상) 왕복",
         "",
         f"- GET /health → ok=true: {'✅' if web['health_ok'] else '❌'}",
-        f"- POST /mcp tools/list → 도구 {web['tools']}종: {'✅' if web['tools'] == 4 else '❌'}",
+        f"- POST /mcp tools/list → 도구 {web['tools']}종: {'✅' if web['tools'] == 5 else '❌'}",
+        f"- POST /mcp tools/call diff_notices → ok=true: {'✅' if web['diff_ok'] else '❌'}",
         f"- POST /api/analyze → ok=true, 지문 `{str(web['fingerprint']).split(':')[-1][:8]}`: {'✅' if web['analyze_ok'] else '❌'}",
         "",
         "## 파일",

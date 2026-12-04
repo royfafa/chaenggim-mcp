@@ -72,7 +72,12 @@ def _uid(fp: str, ev: dict) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24] + "@chaenggim.mcp"
 
 
-def build(document: dict, fingerprint: str, base_date: str, calendar_name: str = "챙김 일정") -> dict:
+def build(document: dict, fingerprint: str, base_date: str, calendar_name: str = "챙김 일정", mode: str = "full") -> dict:
+    """mode="full" — 근거 인용·알림(VALARM) 포함 완전판 / mode="compact" — 꼭 필요한 속성만 남긴 경량판.
+
+    두 모드 모두 같은 입력이면 바이트까지 같다. 필수 속성(UID·DTSTAMP·DTSTART·SUMMARY)은 공통이다.
+    """
+    compact = mode == "compact"
     events = document["deadlines"]
     stamp = base_date.replace("-", "") + "T000000Z"
     lines = [
@@ -87,13 +92,6 @@ def build(document: dict, fingerprint: str, base_date: str, calendar_name: str =
     google = []
     for ev in events:
         summary = f"[챙김] {ev['label']}"
-        desc = (
-            f"근거: {ev['source']['quote']}\n"
-            f"문서: {document['document']['title']}\n"
-            f"지문: {fingerprint}"
-        )
-        if _span_end(ev) != ev["start"]:
-            desc += f"\n기간: {ev['start']} ~ {_span_end(ev)}"
         lines.append("BEGIN:VEVENT")
         lines.append("UID:" + _uid(fingerprint, ev))
         lines.append("DTSTAMP:" + stamp)
@@ -106,20 +104,29 @@ def build(document: dict, fingerprint: str, base_date: str, calendar_name: str =
             end_time = ev["end_time"] or _plus_hour(ev["start_time"])
             lines.append(f"DTEND;TZID={TZID}:" + _dt_local(ev["end"], end_time))
         lines.append("SUMMARY:" + _esc(summary))
-        lines.append("DESCRIPTION:" + _esc(desc))
-        lines.append("CATEGORIES:" + _esc("챙김," + ev["kind_label"]))
-        lines.append("STATUS:CONFIRMED")
-        lines.append("TRANSP:OPAQUE")
-        trigger = "-PT24H" if ev["is_deadline"] else "-PT2H"
-        lines += [
-            "BEGIN:VALARM",
-            "TRIGGER:" + trigger,
-            "ACTION:DISPLAY",
-            "DESCRIPTION:" + _esc(summary),
-            "END:VALARM",
-        ]
-        lines.append("END:VEVENT")
-
+        if compact:
+            lines.append("END:VEVENT")
+        else:
+            desc = (
+                f"근거: {ev['source']['quote']}\n"
+                f"문서: {document['document']['title']}\n"
+                f"지문: {fingerprint}"
+            )
+            if _span_end(ev) != ev["start"]:
+                desc += f"\n기간: {ev['start']} ~ {_span_end(ev)}"
+            lines.append("DESCRIPTION:" + _esc(desc))
+            lines.append("CATEGORIES:" + _esc("챙김," + ev["kind_label"]))
+            lines.append("STATUS:CONFIRMED")
+            lines.append("TRANSP:OPAQUE")
+            trigger = "-PT24H" if ev["is_deadline"] else "-PT2H"
+            lines += [
+                "BEGIN:VALARM",
+                "TRIGGER:" + trigger,
+                "ACTION:DISPLAY",
+                "DESCRIPTION:" + _esc(summary),
+                "END:VALARM",
+            ]
+            lines.append("END:VEVENT")
         if ev["all_day"]:
             # 구글 캘린더의 dates는 (시작/끝배타) — 여러 날이면 마지막 날 +1일
             dates_param = _dt_local(ev["start"], None) + "/" + _day_after(_span_end(ev))
@@ -133,7 +140,6 @@ def build(document: dict, fingerprint: str, base_date: str, calendar_name: str =
                 "action": "TEMPLATE",
                 "text": summary,
                 "dates": dates_param,
-                "details": f"근거: {ev['source']['quote']}",
                 "ctz": TZID,
             }
         )

@@ -75,6 +75,19 @@ def parse_amount(number: str, unit: str) -> int:
     return n
 
 
+def when_text(ev: dict) -> str:
+    """일정 하나를 한 줄 표기로 만든다. 예: 2026-12-09 09:00~15:30 · 2026-12-07~2026-12-18"""
+    start = ev["start"] + (" " + ev["start_time"] if ev.get("start_time") else "")
+    end_date = ev.get("end") or ev["start"]
+    end_time = ev.get("end_time")
+    if end_date != ev["start"]:
+        tail = end_date + (" " + end_time if end_time else "")
+        return f"{start}~{tail}"
+    if end_time and end_time != ev.get("start_time"):
+        return f"{start}~{end_time}"
+    return start
+
+
 def quote(line: str, limit: int = 120) -> str:
     s = line.strip()
     if len(s) > limit:
