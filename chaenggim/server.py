@@ -42,7 +42,9 @@ INSTRUCTIONS = (
     "유치원·어린이집 알림장, 초등학교 가정통신문, 공모전 요강, 지원사업 공고, 아파트 관리공고를 "
     "지원하며, 안내문 2~5건을 시간순으로 합치는 통합 도구(merge_notices)도 포함합니다. "
     "'매주 화·목 수업', '매월 15일 납부'처럼 주기가 적힌 줄은 반복 일정으로 해석해 "
-    "rrule(예: FREQ=WEEKLY;BYDAY=TU,TH)과 캘린더 RRULE 줄로 돌려줍니다."
+    "rrule(예: FREQ=WEEKLY;BYDAY=TU,TH)과 캘린더 RRULE 줄로 돌려줍니다. "
+    "반복 일정의 구글 캘린더 링크에는 recur=RRULE 값이 함께 붙고, '매주 화·목 14:00 (12/29~1/22)'처럼 "
+    "기간이 적힌 반복은 기간 첫 해당일부터 종료일(UNTIL)까지 반복됩니다."
 )
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -196,7 +198,9 @@ class Handler(BaseHTTPRequestHandler):
             if not chunk:
                 return None, "bad"
             chunks.append(chunk)
-            self.rfile.read(2)  # 청크 끝 CRLF
+            # 청크 끝의 개행은 CRLF·LF 어느 쪽일 수 있으므로 readline으로 비운다.
+            if self.rfile.readline(1024) not in (b"\r\n", b"\n"):
+                return None, "bad"
         raw = b"".join(chunks)
         if not raw:
             return None, "empty"
@@ -263,10 +267,10 @@ class Handler(BaseHTTPRequestHandler):
             n = (qs.get("n") or ["1"])[0]
             revised = (qs.get("revised") or ["0"])[0] not in ("0", "", "false")
             try:
-                body, label = agent.load_sample(n, revised=revised)
+                body, label, applied = agent.load_sample(n, revised=revised)
             except FileNotFoundError:
                 return self._json(404, {"ok": False, "error": {"code": "not_found"}})
-            return self._json(200, {"ok": True, "id": n, "label": label, "revised": revised, "text": body})
+            return self._json(200, {"ok": True, "id": n, "label": label, "revised": applied, "text": body})
         if path in ("/", "/index.html"):
             fp = os.path.join(STATIC_DIR, "index.html")
             if os.path.exists(fp):

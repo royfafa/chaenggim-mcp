@@ -77,15 +77,38 @@ def _event_row(ev: dict) -> dict:
     row = {"label": ev["label"], "kind": ev["kind_label"], "when": util.when_text(ev)}
     if ev["is_deadline"]:
         row["deadline"] = True
+    if ev.get("recurrence"):
+        row["repeat"] = ev["recurrence"].get("text") or "반복"
+        if ev["recurrence"].get("until"):
+            row["until"] = ev["recurrence"]["until"]
     return row
+
+
+def _recurrence_text(ev: dict) -> str:
+    return ((ev.get("recurrence") or {}).get("text") or "").strip()
 
 
 def _event_changes(o: dict, n: dict) -> list[str]:
     changes: list[str] = []
-    if o["start"] != n["start"]:
-        changes.append(f"날짜 {o['start']} → {n['start']}")
-    elif o["end"] != n["end"]:
-        changes.append(f"종료일 {o['end']} → {n['end']}")
+    o_rec, n_rec = _recurrence_text(o), _recurrence_text(n)
+    if o_rec or n_rec:
+        # '매주 화' → '매주 목'은 시작일만 하루 달라진 것이 아니라 반복 요일이 바뀐 것이다.
+        if o_rec != n_rec:
+            changes.append(f"반복 요일 변경 {o_rec or '반복 없음'} → {n_rec or '반복 없음'}")
+        elif o["start"] != n["start"]:
+            changes.append(f"날짜 {o['start']} → {n['start']}")
+        elif o["end"] != n["end"]:
+            changes.append(f"종료일 {o['end']} → {n['end']}")
+        if o_rec == n_rec:
+            o_until = (o.get("recurrence") or {}).get("until")
+            n_until = (n.get("recurrence") or {}).get("until")
+            if o_until != n_until:
+                changes.append(f"반복 종료일 {o_until or '없음'} → {n_until or '없음'}")
+    else:
+        if o["start"] != n["start"]:
+            changes.append(f"날짜 {o['start']} → {n['start']}")
+        elif o["end"] != n["end"]:
+            changes.append(f"종료일 {o['end']} → {n['end']}")
     if (o["start_time"], o["end_time"]) != (n["start_time"], n["end_time"]):
         before = o["start_time"] or "시간없음"
         if o["end_time"] and o["end_time"] != o["start_time"]:

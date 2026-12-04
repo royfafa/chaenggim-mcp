@@ -122,18 +122,21 @@ WEEKDAY_WORD_RE = re.compile(r"^\s*\(?[월화수목금토일]\)?\s*요일?")
 LEAD_TIME_RE = re.compile(r"^\s*\d{1,2}\s*:\s*\d{2}(?:\s*[~∼\-–—]\s*\d{1,2}\s*:\s*\d{2})?")
 
 # --- 반복 일정(RRULE) -------------------------------------------------------
-# 명확한 표기만 잡는다: '매주 화·목', '매주 금요일', '격주 금요일', '매월 15일'.
-# '매주 중 한 번'·'매달 초'처럼 요일·일자가 분명하지 않은 서술은 반복으로 보지 않는다.
+# 명확한 표기만 잡는다: '매주 화·목', '매주 화요일·목요일', '매주 월요일, 수요일',
+# '격주 금요일', '매월 15일'. '매주 중 한 번'·'매달 초'처럼 요일·일자가 분명하지 않은
+# 서술은 반복으로 보지 않는다.
 WD_CODES = {"월": "MO", "화": "TU", "수": "WE", "목": "TH", "금": "FR", "토": "SA", "일": "SU"}
 WD_INDEX = {c: i for i, c in enumerate("월화수목금토일")}
 REC_WEEKLY_RE = re.compile(
     r"(?P<every>매주|격주)\s*"
-    r"(?P<days>[월화수목금토일](?:\s*[·,、/]\s*[월화수목금토일])*)"
-    r"\s*(?:요일)?"
+    # 요일마다 '요일'을 붙여 쓴 표기('화요일·목요일')와 줄임 표기('화·목')를 모두 받는다.
+    r"(?P<days>[월화수목금토일](?:\s*요일)?(?:\s*[·,、/]\s*[월화수목금토일](?:\s*요일)?)*)"
     r"(?=\s|$|[,.)])"
 )
 REC_MONTHLY_RE = re.compile(r"(?:매월|매달)\s*(?P<dom>\d{1,2})\s*일(?=\s|$|[,.)])")
-LEAD_KOREAN_TIME_RE = re.compile(r"^\s*(?:오전|오후)?\s*\d{1,2}\s*시(?:\s*\d{1,2}\s*분)?")
+# '매주 수요일 급식 없음'·'매주 금요일 휴무'·'매주 화요일 미운영'처럼 안내·부정을 적은 줄은
+# 지켜야 할 일정이 아니므로 반복 일정에서 뺀다.
+REC_NEGATIVE_RE = re.compile(r"없음|없습니다|없어요|휴무|휴강|미운영|미실시|운영하지\s*않|급식\s*없|수업\s*없")
 
 
 def find_recurrence(line: str) -> dict | None:
@@ -159,7 +162,9 @@ def find_recurrence(line: str) -> dict | None:
     if not m:
         return None
     days, seen = [], set()
-    for d in re.findall(r"[월화수목금토일]", m.group("days")):
+    # '화요일·목요일'처럼 풀어 쓴 표기는 '요일'을 걷어 낸 뒤 요일 글자만 센다.
+    # ('요일'의 '일'을 일요일로 세지 않게 한다.)
+    for d in re.findall(r"[월화수목금토일]", m.group("days").replace("요일", "")):
         if d not in seen:
             seen.add(d)
             days.append(d)
@@ -178,6 +183,57 @@ def find_recurrence(line: str) -> dict | None:
         "text": ("격주 " if interval == 2 else "매주 ") + day_word,
         "match": (m.start(), m.end()),
     }
+
+
+def is_negative_notice(line: str) -> bool:
+    """반복 표기가 있어도 일정이 아니라 안내인 줄('급식 없음'·'휴무'·'미운영')."""
+    return bool(REC_NEGATIVE_RE.search(line))
+
+
+def find_recurrence_period(line: str, line_no: int, base: dt.date) -> tuple[dict, dict] | None:
+    """같은 줄에 `(12/29~1/22)`처럼 기간이 함께 적힌 반복 일정의 시작·종료 날짜 토큰.
+
+    기간은 '~'·'부터 … 까지' 같은 이음말로 이어진 두 날짜만 인정하고,
+    한 줄에 날짜가 하나뿐이면 기간이 없는 것으로 본다.
+    """
+    toks = D.find_tokens(line, line_no, base)
+    for a, b in zip(toks, toks[1:]):
+        gap = line[a["end"]:b["start"]]
+        if len(gap) <= 30 and RANGE_GAP.search(gap) and not SENTENCE_PUNCT.search(gap):
+            if b["date"] >= a["date"]:
+                return a, b
+    return None
+
+
+def rrule_until(rrule: str, until_date: str) -> str:
+    """반복 규칙에 종료일(UNTIL)을 붙인다. 예: …;UNTIL=20270122T235959Z"""
+    return rrule + ";UNTIL=" + until_date.replace("-", "") + "T235959Z"
+
+
+def recurrence_label(segment: str) -> str:
+    """반복 표기 뒤 문장에서 일정 이름만 남긴다.
+
+    '방과후 수업 14:00 (' → '방과후 수업' — 시간·기간 괄호가 제목에 깨져 남지 않게 한다.
+    """
+    s = re.sub(r"\d{1,2}\s*:\s*\d{2}(?:\s*[~∼\-–—]\s*\d{1,2}\s*:\s*\d{2})?", " ", segment)
+    s = re.sub(r"[(\[（].*?[)\]）]", " ", s)
+    s = re.sub(r"[()（）\[\]{}]", " ", s)
+    s = s.replace("~", " ").replace("∼", " ")
+    return util.clean_label(s, 40)
+
+
+def _strip_recurrence_phrase(text: str) -> str:
+    """일정 이름에 섞인 반복 표기를 걷어 낸다(날짜가 하나뿐인 줄의 이름 정리).
+
+    '매주 화요일 12월 10일 학부모 상담'처럼 반복 표기와 날짜가 함께 있는 줄에서
+    일정 이름이 '매주 화요일'만 남지 않게 한다.
+    """
+    if not text:
+        return text
+    rec = find_recurrence(text)
+    if not rec:
+        return text
+    return recurrence_label(text[:rec["match"][0]] + " " + text[rec["match"][1]:])
 
 
 def first_occurrence(rec: dict, base: dt.date) -> dt.date:
@@ -423,9 +479,34 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
             prev_heading = util.strip_marker(s)
         heading_by_line[i] = prev_heading
 
+    # 반복 표기가 있는 줄을 먼저 가려 둔다.
+    # - 기간(12/29~1/22)이 함께 있으면 그 기간이 끝나는 날까지 반복하는 한 건으로 만든다.
+    # - 날짜가 하나만 적힌 줄은 그 날짜를 그대로 쓰고 반복은 붙이지 않는다(v1.6 동작).
+    # - '급식 없음'·'휴무'·'미운영'처럼 안내만 적은 줄은 일정으로 만들지 않는다.
+    rec_plans: dict[int, dict] = {}
+    for i, raw in enumerate(lines):
+        rec = find_recurrence(raw)
+        if not rec:
+            continue
+        if is_negative_notice(raw):
+            rec_plans[i] = {"skip": True}
+            continue
+        period = find_recurrence_period(raw, i + 1, base)
+        if period:
+            rec_plans[i] = {"rec": rec, "period": period}
+        elif D.find_tokens(raw, i + 1, base):
+            # 날짜가 하나만 적힌 줄은 그 날짜를 그대로 쓰고 반복은 붙이지 않는다(날짜 일정으로 처리).
+            rec_plans[i] = {"skip_recur": True}
+        else:
+            rec_plans[i] = {"rec": rec, "period": None}
+    period_lines = {i for i, plan in rec_plans.items() if plan.get("period")}
+    skip_lines = {i for i, plan in rec_plans.items() if plan.get("skip")}
+
     per_line: list[tuple[int, str, list[dict]]] = []
     last_event_date: dt.date | None = None
     for i, raw in enumerate(lines):
+        if i in period_lines or i in skip_lines:
+            continue
         abs_toks = D.find_tokens(raw, i + 1, base)
         # '당일'은 같은 줄의 날짜, 없으면 직전 일정의 날짜를 가리킨다(추측하지 않는다).
         same_day = None if abs_toks else last_event_date
@@ -468,13 +549,14 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
                 end_t = ts2[0] if ts2 else None
 
             left = util.clean_label(line[:a["start"]])
+            left = _strip_recurrence_phrase(left)
             gap_words = util.clean_label(gap_text.replace("부터", " "), 30)
             if (not left or len(left) <= 4) and util.has_korean(gap_words, 2):
                 left = gap_words
             if not left:
                 # 날짜가 줄 앞에 오는 줄('12월 11일 금요일 우유급식비 납부')은
                 # 윗줄 제목을 가져오지 않고 그 줄의 나머지에서 일정명을 잡는다.
-                left = _label_after_date(line, (b["end"] if b else a["end"]))
+                left = _strip_recurrence_phrase(_label_after_date(line, (b["end"] if b else a["end"])))
             if not left:
                 heading_cand = util.clean_label(heading_by_line.get(line_idx, ""), 30)
                 if heading_cand and len(heading_cand) >= 2:
@@ -516,23 +598,39 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
             )
             j += 2 if b else 1
 
-    # 반복 일정: 날짜가 따로 적혀 있지 않고 '매주 화·목'·'매월 15일'처럼 주기만 적힌 줄.
-    # (날짜가 함께 적힌 줄은 그 날짜를 그대로 쓰고, 반복은 붙이지 않는다.)
-    for i, raw in enumerate(lines):
-        rec = find_recurrence(raw)
-        if not rec:
+    # 반복 일정: '매주 화·목'·'매월 15일'처럼 주기만 적힌 줄, 그리고
+    # '매주 화·목 방과후 수업 14:00 (12/29~1/22)'처럼 기간이 함께 적힌 줄.
+    for i, plan in sorted(rec_plans.items()):
+        if plan.get("skip") or plan.get("skip_recur"):
             continue
-        if D.find_tokens(raw, i + 1, base):
-            continue
-        rest = raw[rec["match"][1]:]
-        ts = D.times_in(rest)
+        raw = lines[i]
+        rec = plan["rec"]
+        period = plan.get("period")
+        if period:
+            # 기간이 있는 반복: 기간 시작일 이후 첫 해당 요일부터, 기간 마지막 날까지(UNTIL).
+            start_tok, end_tok = period
+            occur = first_occurrence(rec, dt.date.fromisoformat(start_tok["date"]))
+            segment = raw[rec["match"][1]:start_tok["start"]]
+            ts = D.times_in(segment)
+            if not ts:  # 시간이 기간 괄호 뒤에 적힌 경우
+                ts = D.times_in(raw[end_tok["end"]:])
+            label = recurrence_label(segment)
+            recurrence = {k: rec[k] for k in ("freq", "interval", "days", "by_month_day", "text")}
+            recurrence["until"] = end_tok["date"]
+            rrule = rrule_until(rec["rrule"], end_tok["date"])
+        else:
+            rest = raw[rec["match"][1]:]
+            ts = D.times_in(rest)
+            occur = first_occurrence(rec, base)
+            label = recurrence_label(rest)
+            recurrence = {k: rec[k] for k in ("freq", "interval", "days", "by_month_day", "text")}
+            rrule = rec["rrule"]
         start_t = ts[0] if ts else None
         end_t = ts[1] if len(ts) >= 2 else None
-        label = util.clean_label(LEAD_KOREAN_TIME_RE.sub("", LEAD_TIME_RE.sub("", rest)), 40)
         if not util.has_korean(label, 2):
             heading_cand = util.clean_label(heading_by_line.get(i, ""), 30)
             label = heading_cand if len(heading_cand) >= 2 else "반복 일정"
-        start_date = first_occurrence(rec, base).isoformat()
+        start_date = occur.isoformat()
         kind = _kind_of(label)
         events.append(
             {
@@ -548,12 +646,20 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
                 "stated_weekday": None,
                 "reserve": False,
                 "is_deadline": kind in ("application", "change", "submission", "payment"),
-                "recurrence": {k: rec[k] for k in ("freq", "interval", "days", "by_month_day", "text")},
-                "rrule": rec["rrule"],
+                "recurrence": recurrence,
+                "rrule": rrule,
                 "source": {"line": i + 1, "quote": util.quote(raw)},
                 "assumptions": [],
             }
         )
+        if period is None:
+            warnings.append(
+                f"'{label}' 반복 일정은 끝나는 날이 없어 계속 반복됩니다 — 반복 종료일을 확인해 주세요"
+            )
+            if rec["interval"] == 2:
+                warnings.append(
+                    f"'{label}' 격주 첫 회 날짜는 기준일 기준으로 잡았으니 첫 주 여부를 확인하세요"
+                )
 
     # 중복 제거(같은 라벨·같은 시작) 후 고정 정렬
     seen = set()
@@ -598,7 +704,8 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
     recurring = sum(1 for ev in unique if ev.get("rrule"))
     if recurring:
         warnings.append(
-            f"반복 일정 {recurring}건은 첫 발생일 1건으로 표시하고 캘린더에 반복 규칙(RRULE)을 넣었습니다"
+            f"반복 일정 {recurring}건은 첫 발생일 1건으로 표시하고 캘린더에 반복 규칙(RRULE)을, "
+            "기간이 적힌 경우 종료일(UNTIL)까지 넣었습니다"
         )
     past_rel = D.past_relative_note(
         base,

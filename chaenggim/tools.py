@@ -208,13 +208,21 @@ def _coerce_event(row: dict) -> dict | None:
     if row.get("rrule"):
         event["rrule"] = str(row["rrule"])
         rec = row.get("recurrence")
-        event["recurrence"] = rec if isinstance(rec, dict) else {
-            "freq": str(row["rrule"]).split(";", 1)[0].replace("FREQ=", ""),
-            "interval": 1,
-            "days": [],
-            "by_month_day": None,
-            "text": "반복",
-        }
+        if not isinstance(rec, dict):
+            rec = {
+                "freq": str(row["rrule"]).split(";", 1)[0].replace("FREQ=", ""),
+                "interval": 1,
+                "days": [],
+                "by_month_day": None,
+                "text": "반복",
+            }
+        if not rec.get("until"):
+            # 경량 응답은 rrule 문자열만 담으므로 종료일(UNTIL)을 여기서 되살린다.
+            m = re.search(r"UNTIL=(\d{8})", str(row["rrule"]))
+            if m:
+                stamp = m.group(1)
+                rec = {**rec, "until": f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:]}"}
+        event["recurrence"] = rec
     return event
 
 
@@ -388,6 +396,19 @@ def _full_export(a: dict, base_date: str, src: str, calendar_name: str, mode: st
 # MCP 도구(에이전트에게 돌아가는 경량 응답)
 # ---------------------------------------------------------------------------
 
+def _doc_head(doc: dict, with_audience: bool = False) -> dict:
+    """도구 응답의 문서 머리말. 비어 있는 장소·집결지 키는 넣지 않아 응답을 짧게 유지한다."""
+    head = {"title": doc["title"], "type": doc["doc_type_label"], "issuer": doc["issuer"]}
+    if with_audience:
+        head["audience"] = doc["audience"]
+    if doc.get("venue"):
+        head["venue"] = doc["venue"]
+    if doc.get("gathering"):
+        head["gathering"] = doc["gathering"]
+    head["summary"] = doc["summary"]
+    return head
+
+
 def parse_notice(args: dict) -> dict:
     try:
         a, base_date, src = _run_analysis(args)
@@ -400,15 +421,7 @@ def parse_notice(args: dict) -> dict:
         for ev in deadlines["events"]
     ]
     body = {
-        "document": {
-            "title": doc["title"],
-            "type": doc["doc_type_label"],
-            "issuer": doc["issuer"],
-            "audience": doc["audience"],
-            "venue": doc["venue"],
-            "gathering": doc.get("gathering") or "",
-            "summary": doc["summary"],
-        },
+        "document": _doc_head(doc, with_audience=True),
         "stats": a["stats"],
         "events": events,
         "next": (
@@ -436,7 +449,10 @@ def _event_row(ev: dict) -> dict:
     if ev.get("rrule"):
         # 반복 일정: 첫 발생일이 when에 오고, 반복 규칙은 rrule(기계용)·repeat(사람용).
         row["rrule"] = ev["rrule"]
-        row["repeat"] = (ev.get("recurrence") or {}).get("text") or "반복"
+        rec = ev.get("recurrence") or {}
+        row["repeat"] = rec.get("text") or "반복"
+        if rec.get("until"):
+            row["until"] = rec["until"]
     return row
 
 
@@ -458,7 +474,10 @@ def extract_deadlines(args: dict) -> dict:
             row["reserve"] = True
         if ev.get("rrule"):
             row["rrule"] = ev["rrule"]
-            row["repeat"] = (ev.get("recurrence") or {}).get("text") or "반복"
+            rec = ev.get("recurrence") or {}
+            row["repeat"] = rec.get("text") or "반복"
+            if rec.get("until"):
+                row["until"] = rec["until"]
         events.append(row)
     nxt = full["next"]
     body = {
@@ -653,6 +672,9 @@ def merge_notices(args: dict) -> dict:
             }
             if ev.get("rrule"):
                 row["rrule"] = ev["rrule"]
+                until = (ev.get("recurrence") or {}).get("until")
+                if until:
+                    row["until"] = until
             events.append(row)
         check = cl.build(a, base_date)
         groups: dict[tuple, list[dict]] = {}
@@ -721,7 +743,8 @@ def merge_notices(args: dict) -> dict:
         "events": [
             {"doc": e["doc"], "label": e["label"], "when": e["when"],
              "d_day": e["d_day"], **({"deadline": True} if e["deadline"] else {}),
-             **({"rrule": e["rrule"]} if e.get("rrule") else {})}
+             **({"rrule": e["rrule"]} if e.get("rrule") else {}),
+             **({"until": e["until"]} if e.get("until") else {})}
             for e in shown_events
         ],
         "supplies": supplies,
@@ -762,7 +785,7 @@ def _merge_warnings(analyses: list[dict]) -> list[str]:
 
 def _fit_merge(result: dict, limit: int = MAX_TOOL_CHARS) -> dict:
     """통합 응답이 2,000자를 넘지 않게 목록을 뒤에서부터 줄이고, 줄인 사실을 남긴다."""
-    note = "응답 2,000자 제한에 맞춰 일부 목록을 줄였습니다 — 문서별 상세는 analyze_notice로 확인할 수 있습니다"
+    note = "2,000자 제한으로 일부만 표시 — 전체는 도구별 응답에서 확인할 수 있습니다"
     reserve = len(note) + 20
 
     def over() -> bool:
@@ -861,14 +884,7 @@ def analyze_notice(args: dict) -> dict:
         # 잘렸다는 사실을 숫자로 밝힌다(나머지는 extract_deadlines·문서별 도구에서 확인).
         warnings.append(f"일정 {len(events)}건만 표시(전체 {len(events_all)}건)")
     body = {
-        "document": {
-            "title": doc["title"],
-            "type": doc["doc_type_label"],
-            "issuer": doc["issuer"],
-            "venue": doc["venue"],
-            "gathering": doc.get("gathering") or "",
-            "summary": doc["summary"],
-        },
+        "document": _doc_head(doc),
         "counts": counts,
         "next": (
             {"label": deadlines["next"]["label"], "d_day": deadlines["next"]["d_day"],
@@ -1041,7 +1057,7 @@ def _fit(result: dict, limit: int = MAX_TOOL_CHARS) -> dict:
     줄인 사실은 trimmed 플래그와 경고로 남긴다(자르고 숨기지 않는다).
     경고 문구가 들어갈 자리까지 미리 계산해, 결과는 항상 상한 이내로 돌려준다.
     """
-    note = "응답 2,000자 제한에 맞춰 일부 목록을 줄였습니다 — 전체는 도구를 나눠 확인할 수 있습니다"
+    note = "2,000자 제한으로 일부만 표시 — 전체는 도구별 응답에서 확인할 수 있습니다"
     reserve = len(note) + 20  # 경고 문구·trimmed 플래그가 차지할 자리
 
     def size() -> int:
@@ -1104,7 +1120,7 @@ def _fit(result: dict, limit: int = MAX_TOOL_CHARS) -> dict:
         result.pop("filename", None)
         trimmed.append("filename")
     if over() and result.get("warnings"):
-        result["warnings"] = [w for w in result["warnings"] if "줄였습니다" not in w][:2]
+        result["warnings"] = [w for w in result["warnings"] if "제한으로 일부만" not in w][:2]
         trimmed.append("warnings")
     if over() and result.get("next"):
         result.pop("next", None)
@@ -1292,7 +1308,9 @@ TOOLS = [
             "추출한 일정으로 구글 캘린더 링크(google_links), 카카오톡 요약 문구(kakao_text), "
             "캘린더 파일 이름(filename)을 반환합니다. "
             "ics 옵션('none', 'compact', 'full')에 따라 ICS 원문 포함 여부를 결정하며, "
-            "여러 날 기간 일정은 시작일부터 마지막 날까지 포함합니다."
+            "여러 날 기간 일정은 시작일부터 마지막 날까지 포함합니다. "
+            "반복 일정은 ICS의 RRULE 줄과 구글 캘린더 링크의 recur 값으로 함께 전달되고, "
+            "기간이 적힌 반복은 종료일(UNTIL)까지 반복됩니다."
         ),
         "inputSchema": {
             "type": "object",

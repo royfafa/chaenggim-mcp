@@ -980,7 +980,8 @@ def v16_checks() -> list[tuple[str, bool]]:
         texts += [tool["name"], tool["title"], tool["description"]] + _schema_texts(tool["inputSchema"])
     checks.append(("v1.6-6: 도구 설명·스키마·INSTRUCTIONS에 명령형·호출 순서 표현 0건",
                    not any(b in t for t in texts for b in banned)))
-    checks.append(("v1.6-6: __version__ = 1.6.0", __version__ == "1.6.0"))
+    checks.append(("v1.6-6: __version__ 값이 버전 형식(예: 1.7.0)",
+                   re.fullmatch(r"\d+\.\d+\.\d+", __version__) is not None))
     return checks
 
 
@@ -1041,6 +1042,236 @@ def api_v16_smoke() -> dict:
         out["ui_ok"] = all(k in html for k in (
             "단건 정리", "안내문 비교", "여러 안내문 통합", "urgent", "gathering",
             "apply_links", "accounts", "rrule", "/api/diff", "/api/merge"))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    return out
+
+
+# --- v1.7 검증용 문서 ----------------------------------------------------
+# 기간 있는 반복: "25일 연속 종일 일정"이 아니라 기간 시작일의 해당 요일부터 종료일(UNTIL)까지.
+RECUR_PERIOD_TEXT = """[안내] ○○초등학교 겨울방학 방과후학교 안내
+
+매주 화·목 방과후 수업 14:00 (12/29~1/22)
+참가 신청: 12/8 10:00까지 담임 선생님께 제출
+제출서류: 참가 신청서 1부
+"""
+
+# 풀어 쓴 요일 표기('화요일·목요일', '월요일, 수요일') + 일요일 오인 확인
+RECUR_SPELLED_TEXT = """[안내] ○○초등학교 돌봄교실 안내
+
+매주 화요일·목요일 돌봄교실 15:00
+매주 월요일, 수요일 방과후 영어 16:00
+매주 일요일 가족봉사 10:00
+제출서류: 참가 신청서 1부
+"""
+
+# 부정·안내성 문구('급식 없음'·'휴무'·'미운영')는 반복 일정에서 제외
+RECUR_NEGATIVE_TEXT = """[안내] ○○초등학교 12월 급식 안내
+
+※ 매주 수요일 급식 없음
+매주 금요일 휴무
+매주 화요일 미운영
+매주 월요일 학부모 상담 15:00
+제출서류: 참가 신청서 1부
+"""
+
+# 반복 요일만 바뀐 경우 — 단순 날짜 변경이 아니라 '반복 요일 변경'으로 표시되어야 한다.
+RECUR_DIFF_OLD = """[안내] ○○초등학교 방과후학교 안내
+
+매주 화 방과후 수업 14:00 (12/29~1/22)
+제출서류: 참가 신청서 1부
+"""
+
+RECUR_DIFF_NEW = RECUR_DIFF_OLD.replace("매주 화 ", "매주 목 ")
+RECUR_DIFF_UNTIL = RECUR_DIFF_OLD.replace("1/22", "2/5")
+
+
+def v17_checks() -> list[tuple[str, bool]]:
+    """v1.7 — 기간 있는 반복·풀어 쓴 요일·부정 문구 제외·diff 요일 변경 + 리뷰 디테일 3건."""
+    checks: list[tuple[str, bool]] = []
+    s1_text = read(SAMPLES[0][1])
+
+    # 1) 기간 있는 반복 → 첫 해당 요일 + 시간 + UNTIL
+    ex = tools.call_tool("extract_deadlines", {"text": RECUR_PERIOD_TEXT, "base_date": BASE})
+    ev = find_event(ex, "방과후 수업")
+    checks.append(("v1.7-1: 기간 있는 반복이 종일 일정이 아니라 '12/29 14:00' 한 건",
+                   bool(ev) and ev["when"].startswith("2026-12-29 14:00")))
+    checks.append(("v1.7-1: 기간 시작일(12/29 화)이 첫 발생일",
+                   bool(ev) and ev["when"][:10] == "2026-12-29" and ev.get("d_day") == "D-28"))
+    checks.append(("v1.7-1: RRULE에 UNTIL=20270122T235959Z",
+                   bool(ev) and ev.get("rrule") == "FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T235959Z"))
+    checks.append(("v1.7-1: 종일 일정이 아님(all_day false)", bool(ev) and "14:00" in ev["when"] and not ev["when"].endswith("00:00")))
+    checks.append(("v1.7-1: 일정 제목이 '14:00 ('로 깨지지 않음", bool(ev) and ev["label"] == "방과후 수업"))
+    checks.append(("v1.7-1: 반복 표기에 종료일(until) 포함",
+                   bool(ev) and ev.get("repeat") == "매주 화·목" and ev.get("until") == "2027-01-22"))
+    checks.append(("v1.7-1: 기간 있는 반복에는 '끝나는 날이 없어' 경고 없음",
+                   not any("끝나는 날이 없어" in w for w in ex.get("warnings") or [])))
+
+    ics = tools.call_tool("export_ics_calendar", {"text": RECUR_PERIOD_TEXT, "base_date": BASE, "ics": "compact"})
+    span = ics_span(ics, "방과후 수업")
+    checks.append(("v1.7-1: ICS가 25일 연속(DTEND 20270123)이 아니라 12/29 하루",
+                   span == ("20261229T140000", "20261229T150000")))
+    rrule_lines = [l for l in ics["ics"].replace("\r\n ", "").split("\r\n") if l.startswith("RRULE:")]
+    checks.append(("v1.7-1: ICS RRULE 한 줄(UNTIL 포함)",
+                   rrule_lines == ["RRULE:FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T235959Z"]))
+    glink = next((u for u in (ics.get("google_links") or [])
+                  if u.endswith("&recur=RRULE:FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T235959Z")), None)
+    checks.append(("v1.7-1: 구글 캘린더 링크에 recur=RRULE(UNTIL 포함)", glink is not None))
+    plain = tools.call_tool("export_ics_calendar", {"text": s1_text, "base_date": BASE})
+    checks.append(("v1.7-1: 반복이 없는 일정 링크에는 recur를 붙이지 않음",
+                   all("recur=" not in u for u in plain["google_links"])))
+    an = tools.call_tool("analyze_notice", {"text": RECUR_PERIOD_TEXT, "base_date": BASE})
+    arow = find_event(an, "방과후 수업")
+    checks.append(("v1.7-1: analyze_notice 일정에도 rrule·repeat·until",
+                   bool(arow) and arow.get("rrule", "").endswith("UNTIL=20270122T235959Z")
+                   and arow.get("repeat") == "매주 화·목" and arow.get("until") == "2027-01-22"))
+    re_use = tools.call_tool("extract_deadlines", {
+        "analysis": tools.call_tool("parse_notice", {"text": RECUR_PERIOD_TEXT, "base_date": BASE}),
+        "base_date": BASE})
+    rrow = next((e for e in re_use["events"] if e["label"] == "방과후 수업"), None)
+    checks.append(("v1.7-1: analysis로 이어받아도 UNTIL·until 유지",
+                   bool(rrow) and rrow.get("rrule", "").endswith("UNTIL=20270122T235959Z")
+                   and rrow.get("until") == "2027-01-22"))
+
+    # 2) 종료일 없는 반복 경고
+    no_end = tools.call_tool("extract_deadlines", {"text": RECURRENCE_TEXT, "base_date": BASE})
+    warns = " ".join(no_end.get("warnings") or [])
+    checks.append(("v1.7-2: 종료일 없는 반복에 '끝나는 날이 없어 계속 반복됩니다' 경고",
+                   "끝나는 날이 없어 계속 반복됩니다" in warns))
+    checks.append(("v1.7-2: 경고가 어떤 반복인지 일정 이름을 밝힘",
+                   any("도서관 책 반납" in w and "끝나는 날이 없어" in w for w in no_end["warnings"])))
+
+    # 3) 풀어 쓴 요일 표기
+    sp = tools.call_tool("extract_deadlines", {"text": RECUR_SPELLED_TEXT, "base_date": BASE})
+    by = {e["label"]: e for e in sp["events"]}
+    checks.append(("v1.7-3: '매주 화요일·목요일' → BYDAY=TU,TH",
+                   (by.get("돌봄교실") or {}).get("rrule") == "FREQ=WEEKLY;BYDAY=TU,TH"))
+    checks.append(("v1.7-3: '매주 월요일, 수요일' → BYDAY=MO,WE",
+                   (by.get("방과후 영어") or {}).get("rrule") == "FREQ=WEEKLY;BYDAY=MO,WE"))
+    checks.append(("v1.7-3: '요일'의 '일'을 일요일로 잘못 세지 않음(매주 일요일만 SU)",
+                   (by.get("가족봉사") or {}).get("rrule") == "FREQ=WEEKLY;BYDAY=SU"))
+    checks.append(("v1.7-3: 풀어 쓴 요일 일정 3건 모두 인식", len(sp["events"]) == 3))
+
+    # 4) 격주 경고
+    bi = tools.call_tool("extract_deadlines", {"text": RECUR_BIWEEK_TEXT, "base_date": BASE})
+    checks.append(("v1.7-4: 격주 반복에 첫 주 확인 경고",
+                   any("격주 첫 회 날짜는 기준일 기준으로 잡았으니 첫 주 여부를 확인하세요" in w
+                       for w in bi.get("warnings") or [])))
+
+    # 5) 부정·안내성 문구 제외
+    neg = tools.call_tool("extract_deadlines", {"text": RECUR_NEGATIVE_TEXT, "base_date": BASE})
+    rec_labels = [e["label"] for e in neg["events"] if e.get("rrule")]
+    checks.append(("v1.7-5: '급식 없음'·'휴무'·'미운영' 줄은 반복 일정에서 제외",
+                   rec_labels == ["학부모 상담"]))
+    checks.append(("v1.7-5: 남은 반복 일정은 그대로(매주 월요일 → BYDAY=MO)",
+                   (neg["events"][0] if neg["events"] else {}).get("rrule") == "FREQ=WEEKLY;BYDAY=MO"))
+
+    # 6) diff 반복 요일 변경 구분
+    d = tools.call_tool("diff_notices", {"old_text": RECUR_DIFF_OLD, "new_text": RECUR_DIFF_NEW, "base_date": BASE})
+    changed = next((c for c in d["events"]["changed"] if c["label"] == "방과후 수업"), None)
+    ctext = " ".join(changed["changes"]) if changed else ""
+    checks.append(("v1.7-6: '매주 화'→'매주 목'을 반복 요일 변경으로 표시", "반복 요일 변경" in ctext))
+    checks.append(("v1.7-6: 반복 요일 변경은 단순 날짜 변경으로 표시하지 않음",
+                   "날짜 2026-12-01" not in ctext))
+    checks.append(("v1.7-6: 바뀐 점은 1가지로 집계", d["change_count"] == 1 and "반복 요일 변경" in d["summary"]))
+    d2 = tools.call_tool("diff_notices", {"old_text": RECUR_DIFF_OLD, "new_text": RECUR_DIFF_UNTIL, "base_date": BASE})
+    c2 = " ".join((d2["events"]["changed"] or [{}])[0].get("changes") or [])
+    checks.append(("v1.7-6: 반복 종료일(UNTIL) 변경도 따로 표시",
+                   "반복 종료일 2027-01-22 → 2027-02-05" in c2))
+
+    # 7) 분석 응답 길이(샘플 s5 여유)
+    sizes = {sid: len(json.dumps(tools.call_tool("analyze_notice", {"text": read(fname), "base_date": BASE}),
+                                  ensure_ascii=False))
+             for sid, fname, _l in SAMPLES}
+    checks.append((f"v1.7-7: analyze_notice 전 샘플 2,000자 이하 (s5 {sizes['s5']:,}자)",
+                   all(v <= SIZE_LIMIT for v in sizes.values())))
+    checks.append(("v1.7-7: 샘플 s5는 1,990자 이하로 여유", sizes["s5"] <= 1990))
+
+    # 8) 웹 화면·샘플 API 디테일
+    with open(os.path.join(HERE, "chaenggim", "static", "index.html"), encoding="utf-8") as f:
+        html = f.read()
+    checks.append(("v1.7-8: renderMerge 연도 치환이 /20\\d{2}-/g (모든 연도)", "/20\\d{2}-/g" in html))
+    checks.append(("v1.7-8: 미사용 listLines() 함수 제거", "listLines" not in html))
+    body1, label1, applied1 = agent.load_sample("1", revised=True)
+    body4, label4, applied4 = agent.load_sample("4", revised=True)
+    original4 = read(SAMPLES[3][1])
+    checks.append(("v1.7-8: 수정본이 없는 샘플1은 revised=1이어도 '수정본' 라벨을 붙이지 않음",
+                   applied1 is False and "수정본" not in label1 and body1 == read(SAMPLES[0][1])))
+    checks.append(("v1.7-8: 수정본이 있는 샘플4만 '수정본' 라벨·적용 표시",
+                   applied4 is True and label4.endswith(" 수정본") and body4 != original4))
+    api = api_v17_smoke()
+    checks.append(("v1.7-8: /api/sample?n=1&revised=1 → revised false(라벨 그대로)",
+                   api["sample1_revised"] is False and "수정본" not in api["sample1_label"]))
+    checks.append(("v1.7-8: /api/sample?n=4&revised=1 → revised true", api["sample4_revised"] is True))
+    checks.append(("v1.7-8: 청크 끝 개행 LF만 써도 chunked 요청 처리(도구 7종)",
+                   api["lf_status"] == 200 and api["lf_tools"] == EXPECTED_TOOLS))
+
+    # 9) 보안·개인정보·버전
+    banned = ("하세요", "하십시오", "하시오", "부르세요", "먼저", "이어서",
+              "호출하", "사용하", "권장", "선행", "순서", "우선")
+    texts = [srv.INSTRUCTIONS]
+    for tool in tools.TOOLS:
+        texts += [tool["name"], tool["title"], tool["description"]] + _schema_texts(tool["inputSchema"])
+    checks.append(("v1.7-9: 도구 설명·스키마·INSTRUCTIONS에 명령형·호출 순서 표현 0건",
+                   not any(b in t for t in texts for b in banned)))
+    checks.append(("v1.7-9: INSTRUCTIONS에 recur·UNTIL 동작 서술 포함",
+                   "recur=RRULE" in srv.INSTRUCTIONS and "UNTIL" in srv.INSTRUCTIONS))
+    needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
+    haystack = ""
+    for root, _dirs, files in os.walk(os.path.join(HERE, "chaenggim")):
+        for name in files:
+            if name.endswith((".py", ".html")):
+                with open(os.path.join(root, name), encoding="utf-8") as f:
+                    haystack += f.read()
+    for sid, fname, _l in SAMPLES:
+        haystack += read(fname)
+    # v1.7에서 추가한 테스트용 문서(새 문서에 우연히 개인정보가 섞이지 않았는지)
+    haystack += RECUR_PERIOD_TEXT + RECUR_SPELLED_TEXT + RECUR_NEGATIVE_TEXT + RECUR_DIFF_OLD
+    checks.append(("v1.7-9: 코드·화면·샘플·테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
+    checks.append(("v1.7-9: __version__ = 1.7.0", __version__ == "1.7.0"))
+    return checks
+
+
+def api_v17_smoke() -> dict:
+    """샘플 API(수정본 적용 여부)와 청크 끝 개행이 LF인 chunked 본문 처리."""
+    import socket
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    out = {"sample1_revised": None, "sample1_label": "", "sample4_revised": None,
+           "lf_status": 0, "lf_tools": 0}
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/sample?n=1&revised=1", timeout=10) as r:
+            one = json.load(r)
+        out["sample1_revised"] = one.get("revised")
+        out["sample1_label"] = one.get("label") or ""
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/sample?n=4&revised=1", timeout=10) as r:
+            four = json.load(r)
+        out["sample4_revised"] = four.get("revised")
+
+        body = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).encode("utf-8")
+        halves = [body[:len(body) // 2], body[len(body) // 2:]]
+        chunked = b"".join(f"{len(c):X}\n".encode() + c + b"\n" for c in halves) + b"0\n\n"
+        sock = socket.create_connection(("127.0.0.1", port), timeout=15)
+        sock.sendall(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+            b"Accept: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + chunked
+        )
+        data = b""
+        while True:
+            part = sock.recv(65536)
+            if not part:
+                break
+            data += part
+        sock.close()
+        head, _, rest = data.partition(b"\r\n\r\n")
+        out["lf_status"] = int(head.split(b" ")[1]) if head.startswith(b"HTTP/") else 0
+        try:
+            out["lf_tools"] = len(json.loads(rest.decode("utf-8")).get("result", {}).get("tools", []))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            out["lf_tools"] = 0
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -1362,6 +1593,10 @@ def main() -> int:
     v16_passed = sum(1 for _, ok in v16 if ok)
     all_ok &= v16_passed == len(v16)
 
+    v17 = v17_checks()
+    v17_passed = sum(1 for _, ok in v17 if ok)
+    all_ok &= v17_passed == len(v17)
+
     lines = lines[:6] + [
         "",
         "## 요약",
@@ -1396,6 +1631,12 @@ def main() -> int:
         "| 검증 항목 | 결과 |",
         "| --- | --- |",
     ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v16] + [
+        "",
+        f"## v1.7 기간 있는 반복(UNTIL)·풀어 쓴 요일·부정 문구 제외·diff 요일 변경·디테일 3건 검증 ({v17_passed}/{len(v17)})",
+        "",
+        "| 검증 항목 | 결과 |",
+        "| --- | --- |",
+    ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v17] + [
         "",
         "## 도구 응답 길이(에이전트에게 돌아가는 JSON, 글자 수)",
         "",

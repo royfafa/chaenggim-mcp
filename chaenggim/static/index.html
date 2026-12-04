@@ -298,9 +298,12 @@ async function post(path, body){
 
 /* ── 공통 렌더 ─────────────────────────────────────────────── */
 function repeatBadge(e){
-  const text = (e.recurrence && e.recurrence.text) || e.repeat || "";
-  if (!text && !e.rrule) return "";
-  const label = text || String(e.rrule || "").replace("FREQ=", "");
+  const rec = e.recurrence || {};
+  let label = rec.text || e.repeat || "";
+  if (!label && e.rrule) label = String(e.rrule).replace("FREQ=", "");
+  if (!label) return "";
+  const until = e.until || rec.until;
+  if (until) label += " ~" + String(until).replace(/-/g, "/");
   const title = e.rrule ? ` title="${esc(e.rrule)}"` : "";
   return ` <span class="pill rep"${title}>🔁 ${esc(label)}</span>`;
 }
@@ -432,11 +435,6 @@ $("#diffSampleNew").addEventListener("click", async () => {
   if (d.ok) $("#newText").value = d.text;
 });
 
-function listLines(rows, cls){
-  if (!rows || !rows.length) return '<span class="muted">없음</span>';
-  return rows.map(r => `<div class="${cls}">${esc(r)}</div>`).join("");
-}
-
 $("#runDiff").addEventListener("click", async () => {
   const old_text = $("#oldText").value.trim();
   const new_text = $("#newText").value.trim();
@@ -558,7 +556,7 @@ function renderMerge(d){
   $("#mergeEvents").innerHTML = (d.events || []).map(e => `<tr>
       <td class="muted">${esc(e.doc)}</td>
       <td class="dday">${esc(e.d_day || "")}</td>
-      <td class="dd">${esc(String(e.when || "").replace("2026-", "").replace("2027-", ""))}</td>
+      <td class="dd">${esc(String(e.when || "").replace(/20\d{2}-/g, ""))}</td>
       <td><b>${esc(e.label)}</b>${repeatBadge(e)}</td>
     </tr>`).join("") || `<tr><td colspan="4" class="muted">일정을 찾지 못했습니다.</td></tr>`;
   const shown = (d.events || []).length;

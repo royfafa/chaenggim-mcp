@@ -35,6 +35,8 @@ GUIDE = (
 
 
 # 시연 '안내문 비교' 탭용 수정본 — 샘플4를 v1.2 검증과 같은 편집으로 바꿔 둔다.
+# 이 편집은 샘플4에만 정의된 것이다(다른 샘플에 같은 문구가 우연히 있어도 적용하지 않는다).
+REVISED_SAMPLE = "4"
 REVISED_EDITS = (
     ("2026. 12. 10.(목) 09:30 ~ 14:00", "2026. 12. 11.(금) 10:00 ~ 15:00"),
     ("수원 어린이생태체험관 (집결: 어린이집 앞 주차장 09:10)",
@@ -46,16 +48,27 @@ REVISED_EDITS = (
 )
 
 
-def load_sample(n: str, revised: bool = False) -> tuple[str, str]:
+def load_sample(n: str, revised: bool = False) -> tuple[str, str, bool]:
+    """샘플 원문과 표시 이름, 그리고 수정본이 실제로 만들어졌는지(적용 여부)를 돌려준다.
+
+    수정본 편집(REVISED_EDITS)은 샘플4에만 정의되어 있다. 편집이 하나도 적용되지 않은
+    샘플에 '수정본'이라는 이름을 붙이면 원문과 다른 문서처럼 보이므로, 실제로 바뀐 경우에만 붙인다.
+    """
     for key, fname, label in SAMPLES:
         if key == n:
             with open(os.path.join(SAMPLE_DIR, fname), encoding="utf-8") as f:
                 body = f.read()
-            if revised:
+            applied = 0
+            if revised and key == REVISED_SAMPLE:
+                patched = body
                 for before, after in REVISED_EDITS:
-                    body = body.replace(before, after)
+                    if before in patched:
+                        patched = patched.replace(before, after)
+                        applied += 1
+                body = patched
+            if applied:
                 label = label + " 수정본"
-            return body, label
+            return body, label, bool(applied)
     raise FileNotFoundError(n)
 
 
@@ -73,7 +86,7 @@ def respond(text: str, base_date: str | None = None) -> dict:
 
     m = re.fullmatch(r"(?:샘플\s*)?([1-5])\s*(?:번)?", raw)
     if m:
-        body, label = load_sample(m.group(1))
+        body, label, _applied = load_sample(m.group(1))
         result = tools.run_all({"text": body, "base_date": base_date, "title_hint": ""})
         return {"reply": reply_markdown(result), "result": result, "sample": label}
 

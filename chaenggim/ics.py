@@ -123,6 +123,8 @@ def build(document: dict, fingerprint: str, base_date: str, calendar_name: str =
                 desc += f"\n기간: {ev['start']} ~ {_span_end(ev)}"
             if ev.get("recurrence"):
                 desc += f"\n반복: {ev['recurrence']['text']} ({ev['rrule']})"
+                if ev["recurrence"].get("until"):
+                    desc += f"\n반복 종료일: {ev['recurrence']['until']}까지"
             lines.append("DESCRIPTION:" + _esc(desc))
             lines.append("CATEGORIES:" + _esc("챙김," + ev["kind_label"]))
             lines.append("STATUS:CONFIRMED")
@@ -152,13 +154,15 @@ def build(document: dict, fingerprint: str, base_date: str, calendar_name: str =
                 "ctz": TZID,
             }
         )
-        google.append(
-            {
-                "event_id": ev["id"],
-                "label": ev["label"],
-                "url": "https://calendar.google.com/calendar/render?" + query,
-            }
-        )
+        url = "https://calendar.google.com/calendar/render?" + query
+        link = {"event_id": ev["id"], "label": ev["label"], "url": url}
+        if ev.get("rrule"):
+            # 반복 일정: 구글 캘린더 템플릿 링크의 recur 필드에 RFC 5545 RRULE을 그대로 붙인다.
+            # (2026-12-05 실사 확인: ':·=·;·,'를 인코딩하지 않은 형식으로 반복이 채워짐)
+            url += "&recur=RRULE:" + ev["rrule"]
+            link["url"] = url
+            link["recur"] = ev["rrule"]
+        google.append(link)
 
     lines.append("END:VCALENDAR")
     ics = "\r\n".join(_fold(l) for l in lines) + "\r\n"
@@ -200,7 +204,11 @@ def kakao_text(document: dict, base_date: str, ics_note: str | None = None) -> s
         else:
             t = f" {ev['start_time']}" if ev["start_time"] else ""
         mark = "⏰" if ev["is_deadline"] else ("☔" if ev.get("reserve") else "•")
-        repeat = f" ({ev['recurrence']['text']})" if ev.get("recurrence") else ""
+        repeat = ""
+        if ev.get("recurrence"):
+            rec = ev["recurrence"]
+            until = rec.get("until")
+            repeat = f" ({rec['text']}" + (f" ~{until.replace('-', '/')}" if until else "") + ")"
         lines.append(f"{mark} {dd['label']} {md}{t} · {ev['label']}{repeat}")
     supplies = [i["label"] for i in items if i["category"] in ("준비물", "복장")]
     docs = [i["label"] for i in items if i["category"] == "서류"]
