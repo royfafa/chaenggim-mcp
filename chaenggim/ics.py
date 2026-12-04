@@ -16,6 +16,7 @@ from . import __version__
 
 PRODID = f"-//Chaenggim//Notice to Plan MCP {__version__}//KO"
 TZID = "Asia/Seoul"
+DEFAULT_ICS_NOTE = "※ 캘린더(.ics) 첨부 — 챙김"
 
 
 def _esc(s: str) -> str:
@@ -72,7 +73,8 @@ def _uid(fp: str, ev: dict) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24] + "@chaenggim.mcp"
 
 
-def build(document: dict, fingerprint: str, base_date: str, calendar_name: str = "챙김 일정", mode: str = "full") -> dict:
+def build(document: dict, fingerprint: str, base_date: str, calendar_name: str = "챙김 일정", mode: str = "full",
+          ics_note: str | None = None) -> dict:
     """mode="full" — 근거 인용·알림(VALARM) 포함 완전판 / mode="compact" — 꼭 필요한 속성만 남긴 경량판.
 
     두 모드 모두 같은 입력이면 바이트까지 같다. 필수 속성(UID·DTSTAMP·DTSTART·SUMMARY)은 공통이다.
@@ -91,7 +93,8 @@ def build(document: dict, fingerprint: str, base_date: str, calendar_name: str =
     ]
     google = []
     for ev in events:
-        summary = f"[챙김] {ev['label']}"
+        tag = "(예비일) " if ev.get("reserve") else ""
+        summary = f"[챙김] {tag}{ev['label']}"
         lines.append("BEGIN:VEVENT")
         lines.append("UID:" + _uid(fingerprint, ev))
         lines.append("DTSTAMP:" + stamp)
@@ -157,7 +160,7 @@ def build(document: dict, fingerprint: str, base_date: str, calendar_name: str =
     return {
         "ics": ics,
         "google_links": google,
-        "kakao_text": kakao_text(document, base_date),
+        "kakao_text": kakao_text(document, base_date, ics_note=ics_note),
         "event_count": len(events),
         "filename_hint": _filename(document),
     }
@@ -169,7 +172,8 @@ def _filename(document: dict) -> str:
     return (safe or "챙김일정") + ".ics"
 
 
-def kakao_text(document: dict, base_date: str) -> str:
+def kakao_text(document: dict, base_date: str, ics_note: str | None = None) -> str:
+    """카톡에 바로 붙여넣는 요약. ics_note로 마지막 줄을 바꿔 '첨부 안 함' 응답과 어끇나지 않게 한다."""
     base = dt.date.fromisoformat(base_date)
     doc = document["document"]
     events = document["deadlines"]
@@ -189,7 +193,7 @@ def kakao_text(document: dict, base_date: str) -> str:
             t = ""
         else:
             t = f" {ev['start_time']}" if ev["start_time"] else ""
-        mark = "⏰" if ev["is_deadline"] else "•"
+        mark = "⏰" if ev["is_deadline"] else ("☔" if ev.get("reserve") else "•")
         lines.append(f"{mark} {dd['label']} {md}{t} · {ev['label']}")
     supplies = [i["label"] for i in items if i["category"] in ("준비물", "복장")]
     docs = [i["label"] for i in items if i["category"] == "서류"]
@@ -200,5 +204,10 @@ def kakao_text(document: dict, base_date: str) -> str:
     pay = [i for i in items if i["category"] == "납부"]
     if pay:
         lines += ["💳 납부: " + ", ".join(i["label"] for i in pay)]
-    lines += ["", "※ 캘린더(.ics) 첨부 — 챙김"]
+    accounts = doc.get("accounts") or []
+    if accounts:
+        acc = accounts[0]
+        bank = (acc.get("bank") or "") + (" " if acc.get("bank") else "")
+        lines += [f"🏦 입금 계좌: {bank}{acc['masked']} (원문 계좌 확인)"]
+    lines += ["", ics_note or DEFAULT_ICS_NOTE]
     return "\n".join(lines)

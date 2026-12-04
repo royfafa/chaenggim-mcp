@@ -67,6 +67,20 @@ PHONE_RE = re.compile(r"(?<!\d)(0\d{1,2}-\d{3,4}-\d{4})(?!\d)")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 AMOUNT_RE = re.compile(r"([0-9][0-9,]{0,12})\s*(만\s*원|원)")
 
+# 신청·접수 링크(구글폼·네이버폼·공식 안내 페이지). 괄호·따옴표 직전에서 끊는다.
+URL_RE = re.compile(r"https?://[^\s<>\"'`()\[\]{}]+[^\s<>\"'`()\[\]{}.,;:!?]")
+FORM_HOSTS = (
+    "forms.gle", "docs.google.com/forms", "forms.office.com", "form.naver.com",
+    "naver.me", "bit.ly", "tally.so", "typeform.com", "survey",
+)
+
+# 계좌번호: 123-456-789012 · 110-1234-567890 같은 3~4마디 숫자(하이픈/공백).
+ACCOUNT_RE = re.compile(r"(?<!\d)(\d{2,6}[- ]\d{2,6}[- ]\d{2,7})(?!\d)")
+BANK_RE = re.compile(
+    r"(KB국민|국민|신한|우리|하나|NH농협|농협|IBK기업|기업|카카오뱅크|토스뱅크|케이뱅크|"
+    r"SC제일|씨티|수협|대구|부산|경남|광주|전북|제주|새마을|우체국|산업)\s*은행?"
+)
+
 
 def parse_amount(number: str, unit: str) -> int:
     n = int(number.replace(",", ""))
@@ -86,6 +100,27 @@ def when_text(ev: dict) -> str:
     if end_time and end_time != ev.get("start_time"):
         return f"{start}~{end_time}"
     return start
+
+
+def is_form_url(url: str) -> bool:
+    low = url.lower()
+    return any(h in low for h in FORM_HOSTS)
+
+
+def mask_account(account: str) -> str:
+    """계좌번호는 끝 4자리만 남기고 가린다(도구 응답에 원문 계좌를 남기지 않는다)."""
+    digits = re.sub(r"\D", "", account or "")
+    if len(digits) <= 4:
+        return "*" * len(digits)
+    keep_from = len(digits) - 4
+    out, seen = [], 0
+    for ch in account:
+        if ch.isdigit():
+            seen += 1
+            out.append(ch if seen > keep_from else "*")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def quote(line: str, limit: int = 120) -> str:

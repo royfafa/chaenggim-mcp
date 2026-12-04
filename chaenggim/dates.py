@@ -2,12 +2,15 @@
 
 지원 표기
 - 2026. 12. 9.(수) 09:00 ~ 15:30
-- 2026년 12월 9일 / 2026-12-09 / 12. 9.(수) / 12월 9일
+- 2026년 12월 9일 / 2026-12-09 / 2026/12/09 / 12/9 / 12/09
+- 12. 9.(수) / 12월 9일
 - 12. 1.(화) 10:00 ~ 12. 20.(일) 18:00
 - 2027. 1. 12.(화)부터 ... 2027. 2. 27.(토)까지
 - 15시, 오후 3시 30분, 17:00까지
+- 상대 날짜: 오늘·내일·모레·글피, 이번 주 금요일, 다음 주 월요일, 당일(문맥의 행사일)
 
 연도가 없는 표기는 base_date 기준으로 추정한다(45일 넘게 과거면 다음 해).
+상대 날짜는 base_date로부터 결정적으로 계산한다(실행 시각·요일과 무관).
 """
 
 from __future__ import annotations
@@ -22,8 +25,12 @@ MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
 DATE_RE = re.compile(
     r"(?P<y1>20\d{2})\s*[.년]\s*(?P<m1>\d{1,2})\s*[.월]\s*(?P<d1>\d{1,2})\s*일?\s*\.?"
     r"|(?P<y2>20\d{2})-(?P<m2>\d{1,2})-(?P<d2>\d{1,2})\s*\.?"
-    r"|(?<![\d.])(?P<m3>\d{1,2})\s*\.\s*(?P<d3>\d{1,2})\s*\.?(?!\d)"
-    r"|(?<![\d])(?P<m4>\d{1,2})\s*월\s*(?P<d4>\d{1,2})\s*일?"
+    # 2026/12/09 (연도 있는 슬래시 표기)를 12/09보다 먼저 잡는다.
+    r"|(?P<y3>20\d{2})\s*/\s*(?P<m5>\d{1,2})\s*/\s*(?P<d5>\d{1,2})(?!\d)"
+    r"|(?<![\d./])(?P<m3>\d{1,2})\s*\.\s*(?P<d3>\d{1,2})\s*\.?(?!\d)"
+    # 12/9 · 12/09 — '변경: 12/9 16:00까지' 같은 슬래시 날짜
+    r"|(?<![\d/])(?P<m6>\d{1,2})\s*/\s*(?P<d6>\d{1,2})(?![\d/])"
+    r"|(?<!\d)(?P<m4>\d{1,2})\s*월\s*(?P<d4>\d{1,2})\s*일?"
 )
 
 TIME_RE = re.compile(
@@ -40,6 +47,22 @@ NO_SPACE_UNIT = ("월", "주", "년", "일", "차")
 WEEKDAY_AFTER = re.compile(r"\s*\(([월화수목금토일])\)")
 RANGE_GAP = re.compile(r"[~∼\-–—]|부터")
 SENTENCE_PUNCT = re.compile(r"[.;。]")
+
+# --- 상대 날짜 -------------------------------------------------------------
+# 기준일로부터의 일수 오프셋. 실행 시각이 아니라 base_date만 본다(결정적).
+REL_OFFSET = {"오늘": 0, "금일": 0, "내일": 1, "명일": 1, "모레": 2, "글피": 3}
+REL_RE = re.compile("|".join(sorted(REL_OFFSET, key=len, reverse=True)))
+
+# '이번 주 금요일'·'다음 주 월요일'·'다다음 주 화요일'
+# ('이번 주 수업'처럼 요일 글자가 다른 단어의 첫 글자인 경우를 잡지 않도록 '요일' 또는 괄호를 요구한다.)
+WEEK_REL_RE = re.compile(
+    r"(다다음\s*주|다음\s*주|이번\s*주)"
+    r"\s*(?:\(\s*([월화수목금토일])\s*\)|([월화수목금토일])\s*요일)"
+)
+WEEK_SHIFT = {"이번주": 0, "다음주": 7, "다다음주": 14}
+
+# '당일' — 문맥(같은 줄의 날짜 또는 직전 일정)의 날짜를 가리킨다.
+SAME_DAY_RE = re.compile(r"당일")
 
 
 def is_leap(y: int) -> bool:
@@ -58,8 +81,22 @@ def weekday_of(date: dt.date) -> str:
     return WD_CHARS[date.weekday()]
 
 
+def _token(start: int, end: int, line_no: int, date: dt.date, *, explicit: bool,
+           stated_wd: str | None, relative: str | None) -> dict:
+    return {
+        "start": start,
+        "end": end,
+        "line": line_no,
+        "date": date.isoformat(),
+        "year_explicit": explicit,
+        "stated_weekday": stated_wd,
+        "weekday": weekday_of(date),
+        "relative": relative,
+    }
+
+
 def find_tokens(line: str, line_no: int, base: dt.date) -> list[dict]:
-    """한 줄에서 날짜 토큰을 뽑는다(위치·정규화 결과·요일 표기 포함)."""
+    """한 줄에서 절대 날짜(2026. 12. 9 · 12/9 · 12월 9일) 토큰을 뽑는다."""
     out: list[dict] = []
     for m in DATE_RE.finditer(line):
         g = m.groupdict()
@@ -68,8 +105,13 @@ def find_tokens(line: str, line_no: int, base: dt.date) -> list[dict]:
             y, mo, d = int(g["y1"]), int(g["m1"]), int(g["d1"])
         elif g.get("y2"):
             y, mo, d = int(g["y2"]), int(g["m2"]), int(g["d2"])
+        elif g.get("y3"):
+            y, mo, d = int(g["y3"]), int(g["m5"]), int(g["d5"])
         elif g.get("m3"):
             mo, d, y = int(g["m3"]), int(g["d3"]), None
+            explicit = False
+        elif g.get("m6"):
+            mo, d, y = int(g["m6"]), int(g["d6"]), None
             explicit = False
         else:
             mo, d, y = int(g["m4"]), int(g["d4"]), None
@@ -98,17 +140,36 @@ def find_tokens(line: str, line_no: int, base: dt.date) -> list[dict]:
         if wm:
             stated_wd = wm.group(1)
 
-        out.append(
-            {
-                "start": m.start(),
-                "end": m.end(),
-                "line": line_no,
-                "date": date.isoformat(),
-                "year_explicit": explicit,
-                "stated_weekday": stated_wd,
-                "weekday": weekday_of(date),
-            }
-        )
+        out.append(_token(m.start(), m.end(), line_no, date, explicit=explicit,
+                          stated_wd=stated_wd, relative=None))
+    return out
+
+
+def find_relative_tokens(line: str, line_no: int, base: dt.date,
+                         same_day: dt.date | None = None) -> list[dict]:
+    """한 줄에서 상대 날짜 토큰을 뽑는다(오늘·내일·이번 주 금요일·당일 …).
+
+    same_day: '당일'이 가리킬 날짜(보통 같은 줄의 날짜 또는 직전 일정의 날짜).
+    None이면 '당일'은 해석하지 않는다(추측하지 않는다).
+    """
+    out: list[dict] = []
+    for m in REL_RE.finditer(line):
+        word = m.group(0)
+        d = base + dt.timedelta(days=REL_OFFSET[word])
+        out.append(_token(m.start(), m.end(), line_no, d, explicit=True,
+                          stated_wd=None, relative=word))
+    for m in WEEK_REL_RE.finditer(line):
+        rel = m.group(1).replace(" ", "")
+        wd = m.group(2) or m.group(3)
+        monday = base - dt.timedelta(days=base.weekday())
+        d = monday + dt.timedelta(days=WEEK_SHIFT[rel] + WD_INDEX[wd])
+        out.append(_token(m.start(), m.end(), line_no, d, explicit=True,
+                          stated_wd=wd, relative=m.group(0).strip()))
+    if same_day is not None:
+        for m in SAME_DAY_RE.finditer(line):
+            out.append(_token(m.start(), m.end(), line_no, same_day, explicit=True,
+                              stated_wd=None, relative="당일"))
+    out.sort(key=lambda t: t["start"])
     return out
 
 

@@ -141,6 +141,53 @@ def _compare_amounts(old: list[dict], new: list[dict]) -> dict:
     return {"changed": changed, "added": added, "removed": removed}
 
 
+def _compare_venue(old: str, new: str) -> dict:
+    """집결/행사 장소 변경. 바뀐 장소는 화면에 그대로 보여 준다."""
+    a, b = (old or "").strip(), (new or "").strip()
+    if a == b:
+        return {"changed": None, "added": None, "removed": None}
+    if not a:
+        return {"changed": None, "added": b, "removed": None}
+    if not b:
+        return {"changed": None, "added": None, "removed": a}
+    return {"changed": {"before": a, "after": b}, "added": None, "removed": None}
+
+
+def _compare_cautions(old: list[str], new: list[str]) -> dict:
+    """유의사항(우천·취소 규정 등) 추가·삭제·변경. 날짜만 달라진 줄도 '변경'으로 묶는다."""
+    used_old: set[int] = set()
+    used_new: set[int] = set()
+    for i, o in enumerate(old):
+        key = _norm_label(o)
+        for j, n in enumerate(new):
+            if j in used_new:
+                continue
+            if _norm_label(n) == key:
+                used_old.add(i)
+                used_new.add(j)
+                break
+    changed = []
+    for i, o in enumerate(old):
+        if i in used_old:
+            continue
+        best_j, best_ratio = None, 0.0
+        for j, n in enumerate(new):
+            if j in used_new:
+                continue
+            ratio = difflib.SequenceMatcher(None, _norm_label(o), _norm_label(n)).ratio()
+            if ratio > best_ratio:
+                best_j, best_ratio = j, ratio
+        if best_j is not None and best_ratio >= 0.65:
+            changed.append({"before": o, "after": new[best_j]})
+            used_old.add(i)
+            used_new.add(best_j)
+    return {
+        "added": [n for j, n in enumerate(new) if j not in used_new],
+        "removed": [o for i, o in enumerate(old) if i not in used_old],
+        "changed": changed,
+    }
+
+
 def _money(amount) -> str:
     return f"{amount:,}원" if isinstance(amount, int) else "-"
 
@@ -156,7 +203,10 @@ def _method_kr(method) -> str:
 
 
 def _summary(events_changed: list[dict], events_added: list[dict], events_removed: list[dict],
-             payments: dict, supplies: dict, documents: dict) -> str:
+             payments: dict, supplies: dict, documents: dict,
+             venue: dict | None = None, cautions: dict | None = None) -> str:
+    venue = venue or {"changed": None, "added": None, "removed": None}
+    cautions = cautions or {"changed": [], "added": [], "removed": []}
     lines: list[str] = []
     if events_added:
         lines.append("일정 추가 " + ", ".join(e["label"] for e in events_added[:3]))
@@ -164,6 +214,12 @@ def _summary(events_changed: list[dict], events_added: list[dict], events_remove
         lines.append("일정 삭제 " + ", ".join(e["label"] for e in events_removed[:3]))
     for ev in events_changed[:3]:
         lines.append(f"일정 변경 {ev['label']}({', '.join(ev['changes'])})")
+    if venue["changed"]:
+        lines.append(f"장소 변경 {venue['changed']['before']} → {venue['changed']['after']}")
+    elif venue["added"]:
+        lines.append(f"장소 추가 {venue['added']}")
+    elif venue["removed"]:
+        lines.append(f"장소 삭제 {venue['removed']}")
     for pay in payments["changed"][:3]:
         extra = f" · {pay['method']}" if pay.get("method") else ""
         lines.append(f"납부 변경 {pay['label']} {pay['before']} → {pay['after']}{extra}")
@@ -171,6 +227,12 @@ def _summary(events_changed: list[dict], events_added: list[dict], events_remove
         lines.append("납부 추가 " + ", ".join(payments["added"][:3]))
     if payments["removed"]:
         lines.append("납부 삭제 " + ", ".join(payments["removed"][:3]))
+    for c in cautions["changed"][:2]:
+        lines.append(f"유의사항 변경 {_cut(c['before'])} → {_cut(c['after'])}")
+    if cautions["added"]:
+        lines.append("유의사항 추가 " + ", ".join(_cut(c) for c in cautions["added"][:2]))
+    if cautions["removed"]:
+        lines.append("유의사항 삭제 " + ", ".join(_cut(c) for c in cautions["removed"][:2]))
     if supplies["added"]:
         lines.append("준비물 추가 " + ", ".join(supplies["added"][:4]))
     if supplies["removed"]:
@@ -180,14 +242,27 @@ def _summary(events_changed: list[dict], events_added: list[dict], events_remove
     if documents["removed"]:
         lines.append("서류 삭제 " + ", ".join(documents["removed"][:4]))
     if not lines:
-        return "두 안내문에서 챙길 일정·납부·준비물·서류 변경을 찾지 못했습니다."
-    count = (
+        return "두 안내문에서 챙길 일정·장소·유의사항·납부·준비물·서류 변경을 찾지 못했습니다."
+    count = _count(events_changed, events_added, events_removed, payments, supplies, documents, venue, cautions)
+    return f"달라진 점 {count}가지 — " + " / ".join(lines)
+
+
+def _cut(text: str, limit: int = 40) -> str:
+    s = (text or "").strip()
+    return s if len(s) <= limit else s[:limit].rstrip() + "…"
+
+
+def _count(events_changed, events_added, events_removed, payments, supplies, documents,
+           venue: dict, cautions: dict) -> int:
+    venue_n = 1 if (venue["changed"] or venue["added"] or venue["removed"]) else 0
+    return (
         len(events_added) + len(events_removed) + len(events_changed)
         + len(payments["changed"]) + len(payments["added"]) + len(payments["removed"])
         + len(supplies["added"]) + len(supplies["removed"])
         + len(documents["added"]) + len(documents["removed"])
+        + venue_n
+        + len(cautions["changed"]) + len(cautions["added"]) + len(cautions["removed"])
     )
-    return f"달라진 점 {count}가지 — " + " / ".join(lines)
 
 
 def compare(old_doc: dict, new_doc: dict) -> dict:
@@ -209,20 +284,19 @@ def compare(old_doc: dict, new_doc: dict) -> dict:
         _norm_label,
     )
     documents = _compare_items(_items_of(old_doc, "서류"), _items_of(new_doc, "서류"), _norm_label)
+    venue = _compare_venue(old_doc["document"].get("venue", ""), new_doc["document"].get("venue", ""))
+    cautions = _compare_cautions(old_doc.get("cautions") or [], new_doc.get("cautions") or [])
 
-    count = (
-        len(added) + len(removed) + len(changed)
-        + len(payments["changed"]) + len(payments["added"]) + len(payments["removed"])
-        + len(supplies["added"]) + len(supplies["removed"])
-        + len(documents["added"]) + len(documents["removed"])
-    )
+    count = _count(changed, added, removed, payments, supplies, documents, venue, cautions)
     return {
         "change_count": count,
-        "summary": _summary(changed, added, removed, payments, supplies, documents),
+        "summary": _summary(changed, added, removed, payments, supplies, documents, venue, cautions),
         "events": {"added": added, "removed": removed, "changed": changed},
         "payments": payments,
         "supplies": supplies,
         "documents": documents,
+        "venue": venue,
+        "cautions": cautions,
         "same_event_count": len(pairs) - len(changed),
         "titles": {"before": old_doc["document"]["title"], "after": new_doc["document"]["title"]},
     }

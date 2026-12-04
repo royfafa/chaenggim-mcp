@@ -22,6 +22,7 @@ KIND_ORDER = {
     "ceremony": 5,
     "briefing": 6,
     "event": 7,
+    "reserve": 7.5,
     "class": 8,
     "opening": 9,
     "other": 10,
@@ -37,6 +38,7 @@ KIND_LABEL = {
     "ceremony": "행사·시상식",
     "briefing": "설명회",
     "event": "행사",
+    "reserve": "예비일",
     "class": "수업",
     "opening": "시작",
     "other": "일정",
@@ -104,6 +106,18 @@ ELIG_KW = (
 HEAD_BOX = tuple("□■▶【")
 BULLET_START = tuple(util.BULLET_CHARS)
 
+# 우천 순연·대체일은 '행사'가 아니라 '예비일'로 구분한다.
+RESERVE_KW = ("순연", "예비일", "대체 휴일", "대체일")
+# 주의·유의 문장 안의 상대 날짜('당일 오전 10시까지')는 일정이 아니라 조건 설명이다.
+CAUTION_LINE_RE = re.compile(r"주의|유의|우천|순연|변경됩니다|바뀝니다|알려 ?주세요|불가|어렵|취소|금지|미제출|삼가")
+# 상대 날짜가 일정으로 성립하려면 마감·행동을 뜻하는 말이 같은 줄에 있어야 한다.
+REL_ACTION_RE = re.compile(r"까지|신청|제출|납부|변경|마감|회신|방문|참석|접수|모임|수업|행사|보고|등록|개최")
+
+# 날짜 토큰 뒤에 붙는 조사·요일 표기(라벨 앞에서 걷어낸다).
+LEAD_PARTICLE_RE = re.compile(r"^\s*(?:까지는|부터는|까지|부터|에는|으로|로|에|서)\s*")
+WEEKDAY_WORD_RE = re.compile(r"^\s*\(?[월화수목금토일]\)?\s*요일?")
+LEAD_TIME_RE = re.compile(r"^\s*\d{1,2}\s*:\s*\d{2}(?:\s*[~∼\-–—]\s*\d{1,2}\s*:\s*\d{2})?")
+
 SHORT_UNIT_RE = re.compile(
     r"(?<![가-힣A-Za-z0-9])([가-힣A-Za-z0-9○·]{2,10}(?:초|중|고))"
     r"(?=\s|$|[,.)\]]|에서는|에서|담임|교사)"
@@ -151,7 +165,8 @@ def _is_heading(line: str) -> bool:
     return False
 
 
-def classify_doc_type(text: str) -> tuple[str, str]:
+def classify_doc_type(text: str) -> str:
+    """문서 유형 이름 하나를 돌려준다(가장 많이 맞는 유형)."""
     scores = {
         "학부모 안내문": {
             # 유치원·어린이집·초등학교 공통
@@ -185,7 +200,7 @@ def classify_doc_type(text: str) -> tuple[str, str]:
         score = sum(w for kw, w in scores[name].items() if kw in text)
         if score > best_score:
             best, best_score = name, score
-    return best, best
+    return best
 
 
 DOC_TYPE_CODE = {
@@ -272,14 +287,50 @@ def _label_from(title: str) -> str:
     return util.clean_label(t, 36) or "본 행사"
 
 
+def _label_after_date(line: str, start: int) -> str:
+    """날짜가 줄 앞에 올 때, 그 줄의 나머지 텍스트에서 일정명을 잡는다.
+
+    '12월 11일 금요일 우유급식비 납부' → '우유급식비 납부'
+    '2026. 12. 7.(월) ~ 2026. 12. 18.(금) 18:00 (평일 09:00~18:00)' → ''(제목으로 쓰기 어려움)
+    """
+    right = re.split(r"[;。]|,\s", line[start:])[0]  # 쉼표는 금액(5,000원)을 자르므로 공백 뒤 쉼표만 끊는다
+    for _ in range(3):
+        before = right
+        right = LEAD_PARTICLE_RE.sub("", right)
+        right = WEEKDAY_WORD_RE.sub("", right)
+        right = LEAD_TIME_RE.sub("", right)
+        if right == before:
+            break
+    cand = util.clean_label(right, 40)
+    if len(cand) < 3 or not util.has_korean(cand, 2):
+        return ""
+    if re.match(r"^[\d(\[{]", cand):
+        return ""
+    return cand
+
+
+def _is_reserve(line: str) -> bool:
+    return any(k in line for k in RESERVE_KW)
+
+
+def _keep_relative(tok: dict, line: str) -> bool:
+    """상대 날짜가 '일정'으로 성립하는지. '오늘의 날씨' 같은 문장은 일정이 아니다.
+
+    '이번 주 금요일'처럼 요일을 콕 집은 표기는 그 자체로 일정이고,
+    '오늘·내일' 같은 단어만 있을 때는 마감·행동·시각이 같은 줄에 있어야 한다.
+    """
+    if tok.get("stated_weekday"):
+        return True
+    after = line[tok["end"]:tok["end"] + 6]
+    if re.match(r"^\s*까지", after):
+        return True
+    if REL_ACTION_RE.search(line):
+        return True
+    return bool(D.times_in(line))
+
+
 def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict], list[str]]:
     warnings: list[str] = []
-    per_line: list[tuple[int, str, list[dict]]] = []
-    for i, raw in enumerate(lines):
-        toks = D.find_tokens(raw, i + 1, base)
-        if toks:
-            per_line.append((i, raw, toks))
-
     events: list[dict] = []
     prev_heading = ""
     heading_by_line: dict[int, str] = {}
@@ -288,6 +339,25 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
         if s and not DATE_RE.search(s) and len(util.strip_marker(s)) <= 30:
             prev_heading = util.strip_marker(s)
         heading_by_line[i] = prev_heading
+
+    per_line: list[tuple[int, str, list[dict]]] = []
+    last_event_date: dt.date | None = None
+    for i, raw in enumerate(lines):
+        abs_toks = D.find_tokens(raw, i + 1, base)
+        # '당일'은 같은 줄의 날짜, 없으면 직전 일정의 날짜를 가리킨다(추측하지 않는다).
+        same_day = None if abs_toks else last_event_date
+        rel_toks = D.find_relative_tokens(raw, i + 1, base, same_day=same_day)
+        is_caution = bool(CAUTION_LINE_RE.search(raw))
+        if is_caution:
+            # 주의 문장의 '당일 오전 10시까지'는 조건 설명이므로 일정으로 만들지 않는다.
+            rel_toks = []
+        else:
+            rel_toks = [t for t in rel_toks if _keep_relative(t, raw)]
+        toks = sorted(abs_toks + rel_toks, key=lambda t: t["start"])
+        if toks:
+            per_line.append((i, raw, toks))
+            if not is_caution:
+                last_event_date = dt.date.fromisoformat(toks[-1]["date"])
 
     for line_idx, line, toks in per_line:
         j = 0
@@ -319,13 +389,13 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
             if (not left or len(left) <= 4) and util.has_korean(gap_words, 2):
                 left = gap_words
             if not left:
+                # 날짜가 줄 앞에 오는 줄('12월 11일 금요일 우유급식비 납부')은
+                # 윗줄 제목을 가져오지 않고 그 줄의 나머지에서 일정명을 잡는다.
+                left = _label_after_date(line, (b["end"] if b else a["end"]))
+            if not left:
                 heading_cand = util.clean_label(heading_by_line.get(line_idx, ""), 30)
                 if heading_cand and len(heading_cand) >= 2:
                     left = heading_cand
-            if not left:
-                right = line[(b["end"] if b else a["end"]):]
-                right = re.split(r"[,，;。]", right)[0]
-                left = util.clean_label(right, 30)
             if not left:
                 left = "일정"
 
@@ -336,6 +406,9 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
             if left in ALIAS_LABELS:
                 left = _label_from(title)
                 kind = "event"
+            reserve = _is_reserve(line)
+            if reserve:
+                kind = "reserve"
 
             start_date = a["date"]
             end_date = b["date"] if b else a["date"]
@@ -351,12 +424,11 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
                     "all_day": start_t is None,
                     "weekday": D.weekday_of(dt.date.fromisoformat(start_date)),
                     "stated_weekday": a["stated_weekday"],
+                    "reserve": reserve,
                     "is_deadline": kind in ("application", "change", "submission", "payment")
                     or "마감" in left,
                     "source": {"line": a["line"], "quote": util.quote(line)},
-                    "assumptions": (
-                        ["연도 표기가 없어 기준일의 연도로 추정"] if not a["year_explicit"] else []
-                    ),
+                    "assumptions": _assumptions(a, reserve),
                 }
             )
             j += 2 if b else 1
@@ -390,12 +462,30 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
     inferred = sum(1 for ev in unique if ev["assumptions"])
     if inferred:
         warnings.append(f"연도 표기가 없는 일정 {inferred}건은 기준일 기준으로 연도를 추정했습니다")
+    reserves = sum(1 for ev in unique if ev["reserve"])
+    if reserves:
+        warnings.append(f"우천 등으로 순연되는 날짜 {reserves}건은 일정이 아니라 '예비일'로 구분했습니다")
     no_time = sum(1 for ev in unique if ev["all_day"])
     if no_time:
         warnings.append(f"시간 표기가 없는 일정 {no_time}건은 종일 일정으로 처리했습니다")
     if not unique:
         warnings.append("날짜로 인식된 일정이 없습니다 — 날짜 표기를 확인해 주세요")
     return unique, warnings
+
+
+def _assumptions(tok: dict, reserve: bool) -> list[str]:
+    out: list[str] = []
+    if not tok["year_explicit"]:
+        out.append("연도 표기가 없어 기준일의 연도로 추정")
+    if tok.get("relative"):
+        word = tok["relative"]
+        if word == "당일":
+            out.append("문맥의 행사일(당일)을 기준으로 계산")
+        else:
+            out.append(f"상대 날짜 '{word}'를 기준일로 계산")
+    if reserve:
+        out.append("우천 순연 예비일")
+    return out
 
 
 def _split_values(value: str, keep_whole: bool = False) -> list[str]:
@@ -412,6 +502,20 @@ def _split_values(value: str, keep_whole: bool = False) -> list[str]:
             continue
         out.append(p[:40])
     return out
+
+
+def _item_row(label: str, category: str, line: str, line_no: int, *,
+              amount: int | None = None, pay_method: str | None = None) -> dict:
+    """항목 한 건. 인라인 목록('준비물: A, B')과 불릿 목록('- A')이 같은 모양을 쓰도록 모은다."""
+    row = {
+        "label": label,
+        "category": category,
+        "required": any(k in line for k in ITEM_FLAG_REQUIRED),
+        "amount": amount if category == "납부" else None,
+        "pay_method": pay_method if category == "납부" else None,
+        "source": {"line": line_no, "quote": util.quote(line)},
+    }
+    return row
 
 
 def extract_items(lines: list[str]) -> list[dict]:
@@ -434,18 +538,16 @@ def extract_items(lines: list[str]) -> list[dict]:
                 continue  # 마감·기간을 적은 줄은 항목이 아니라 일정이다
             label_prefix = util.clean_label(head, 20)
             for v in _split_values(value, keep_whole=(cat_inline == "납부")):
-                label = v
-                if cat_inline == "납부":
-                    label = label_prefix if v else label_prefix
+                label = label_prefix if cat_inline == "납부" else v
                 items.append(
-                    {
-                        "label": label,
-                        "category": cat_inline,
-                        "required": any(k in s for k in ITEM_FLAG_REQUIRED),
-                        "amount": _amount_of(v) if cat_inline == "납부" else None,
-                        "pay_method": _pay_method(s, doc_auto, doc_manual) if cat_inline == "납부" else None,
-                        "source": {"line": i + 1, "quote": util.quote(raw)},
-                    }
+                    _item_row(
+                        label,
+                        cat_inline,
+                        s,
+                        i + 1,
+                        amount=_amount_of(v) if cat_inline == "납부" else None,
+                        pay_method=_pay_method(s, doc_auto, doc_manual) if cat_inline == "납부" else None,
+                    )
                 )
             continue
         if _is_heading(s):
@@ -457,14 +559,14 @@ def extract_items(lines: list[str]) -> list[dict]:
             if len(label) < 2:
                 continue
             items.append(
-                {
-                    "label": util.clean_label(label, 40),
-                    "category": section,
-                    "required": any(k in s for k in ITEM_FLAG_REQUIRED),
-                    "amount": _amount_of(label) if section == "납부" else None,
-                    "pay_method": _pay_method(s, doc_auto, doc_manual) if section == "납부" else None,
-                    "source": {"line": i + 1, "quote": util.quote(raw)},
-                }
+                _item_row(
+                    util.clean_label(label, 40),
+                    section,
+                    s,
+                    i + 1,
+                    amount=_amount_of(label) if section == "납부" else None,
+                    pay_method=_pay_method(s, doc_auto, doc_manual) if section == "납부" else None,
+                )
             )
     # 중복 제거
     seen = set()
@@ -612,6 +714,63 @@ def extract_venue(lines: list[str]) -> str:
     return ""
 
 
+def extract_links(lines: list[str]) -> list[dict]:
+    """신청·접수 링크(구글폼·네이버폼·공식 URL). 같은 주소는 한 번만 담는다."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for i, raw in enumerate(lines):
+        for m in util.URL_RE.finditer(raw):
+            url = m.group(0).rstrip(r".,;:)]}")
+            if url in seen:
+                continue
+            seen.add(url)
+            out.append(
+                {
+                    "url": url,
+                    "kind": "form" if util.is_form_url(url) else "web",
+                    "line": i + 1,
+                    "label": util.clean_label(raw[:m.start()] or "", 30) or "신청 링크",
+                }
+            )
+    return out
+
+
+def extract_accounts(lines: list[str]) -> list[dict]:
+    """입금 계좌 안내. 원문 계좌번호는 담지 않고 끝 4자리만 남긴 마스킹 값만 돌려준다."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for i, raw in enumerate(lines):
+        for m in util.ACCOUNT_RE.finditer(raw):
+            digits = re.sub(r"\D", "", m.group(1))
+            if len(digits) < 9:  # 전화번호·날짜 같은 짧은 숫자열은 계좌가 아니다
+                continue
+            if not re.search(r"계좌|입금|은행|납부|송금|무통장", raw):
+                continue
+            masked = util.mask_account(m.group(1))
+            if masked in seen:
+                continue
+            seen.add(masked)
+            bank = ""
+            head = raw[:m.start()]
+            bm = list(util.BANK_RE.finditer(head))
+            if bm:
+                bank = bm[-1].group(1).replace(" ", "")
+            else:
+                # '○○은행'·'지역농협'처럼 목록에 없는 이름도 잡는다.
+                gm = re.search(r"([가-힣○]{2,8})\s*은행", head[-16:])
+                if gm:
+                    bank = gm.group(1) + "은행"
+            out.append(
+                {
+                    "bank": bank,
+                    "masked": masked,
+                    "line": i + 1,
+                    "note": "원문 계좌 확인",
+                }
+            )
+    return out
+
+
 def _merge(a: list[str], b: list[str]) -> list[str]:
     out = []
     for x in a + b:
@@ -623,7 +782,7 @@ def _merge(a: list[str], b: list[str]) -> list[str]:
 def analyze(text: str, base_date: str, title_hint: str = "") -> dict:
     base = dt.date.fromisoformat(base_date)
     lines = util.lines_of(text)
-    doc_type, doc_type_label = classify_doc_type(text)
+    doc_type_label = classify_doc_type(text)
     title = title_hint or pick_title(lines)
     issuer = pick_issuer(lines)
     deadlines, warnings = build_events(lines, base, title)
@@ -639,10 +798,12 @@ def analyze(text: str, base_date: str, title_hint: str = "") -> dict:
     contacts = extract_contacts(lines)
     costs, benefits = extract_money(lines)
     venue = extract_venue(lines)
+    links = extract_links(lines)
+    accounts = extract_accounts(lines)
 
     if not any(it["category"].startswith("서류") or it["category"] == "서류" for it in items):
         warnings.append("제출서류 항목을 찾지 못했습니다 — 원문에 '제출서류·제출물' 표기가 있는지 확인해 주세요")
-    if doc_type not in ("공모전 요강", "지원사업 공고") and not any(
+    if doc_type_label not in ("공모전 요강", "지원사업 공고") and not any(
         it["category"] in ("준비물", "복장") for it in items
     ):
         warnings.append("준비물 항목이 없습니다 — 준비물이 없는 문서일 수 있습니다")
@@ -673,6 +834,8 @@ def analyze(text: str, base_date: str, title_hint: str = "") -> dict:
             "issuer": issuer,
             "audience": audience,
             "venue": venue,
+            "links": links,
+            "accounts": accounts,
             "summary": summary,
             "sections": find_sections(lines),
             "char_count": len(text),

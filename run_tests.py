@@ -14,13 +14,15 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from http.server import ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from chaenggim import __version__, agent, tools, util  # noqa: E402
+from chaenggim import __version__, agent, extract, tools, util  # noqa: E402
+from chaenggim import ics as ics_mod  # noqa: E402
 from chaenggim import server as srv  # noqa: E402
 
 BASE = "2026-12-01"
@@ -216,9 +218,43 @@ CHANGE_TEXT = """[키즈노트] ○○어린이집 알림장
 학부모 상담 주간: 2026. 12. 15.(화) ~ 12. 19.(토)
 """
 
-TOOL_NAMES = ["parse_notice", "extract_deadlines", "build_checklist", "export_ics_calendar"]
+TOOL_NAMES = ["analyze_notice", "parse_notice", "extract_deadlines", "build_checklist", "export_ics_calendar"]
+EXPECTED_TOOLS = 6
 SIZE_LIMIT = 2000
-DIFF_SIZE_LIMIT = 1200
+DIFF_SIZE_LIMIT = 1400
+
+# --- v1.3 검증용 문서 ----------------------------------------------------
+SLASH_TEXT = """[키즈노트] ○○어린이집 알림장
+
+하원 시간 변경: 12/9 16:00까지 키즈노트로 알려 주세요.
+2026/12/15 오후 2시 견학 사진 촬영이 있습니다.
+"""
+
+LEAD_TEXT = """[급식 안내] ○○초등학교 12월 식단
+
+12월 11일 금요일 우유급식비 납부
+12월 16일 화요일 학부모 상담 주간 시작
+"""
+
+REL_TEXT = """[안내] ○○초등학교 체험학습
+
+2026. 12. 10.(목) 14:00 학부모 참관 수업
+참관 신청: 당일 오전 9시까지 접수
+준비물 제출: 내일까지 담임 선생님께 제출
+다음 주 월요일 09:30 학교운영위원회 회의
+이번 주 금요일까지 참가비 5,000원 납부
+오늘 18:00까지 회신서 제출
+오늘의 날씨가 맑겠습니다.
+"""
+
+LINK_TEXT = """[공모전] ○○시 청년 아이디어 공모전 요강
+
+접수 기간: 2026. 12. 5.(토) 10:00 ~ 2026. 12. 20.(일) 18:00
+참가 신청: https://forms.gle/AbCdEf123456 에서 신청서 작성
+참가비: 10,000원 (○○은행 123-456-789012 예금주 ○○재단)
+제출서류: 신청서 1부, 기획서 1부
+제출 기한: 12/20 18:00까지 이메일 제출
+"""
 
 
 def tool_sizes() -> list[list]:
@@ -306,6 +342,231 @@ def extra_checks() -> tuple[list[tuple[str, bool]], list[list]]:
     checks.append(("export full: 근거 인용 포함", "근거:" in full["ics"]))
     checks.append(("export compact < full 길이", len(comp["ics"]) < len(full["ics"])))
     return checks, rows
+
+
+def v13_checks() -> list[tuple[str, bool]]:
+    """v1.3 — 버그 수정 6건 + 신규 기능 5건 검증."""
+    checks: list[tuple[str, bool]] = []
+    s1_text = read(SAMPLES[0][1])
+    s4_text = read(SAMPLES[3][1])
+
+    # 1) 슬래시 날짜
+    ex = tools.call_tool("extract_deadlines", {"text": SLASH_TEXT, "base_date": BASE})
+    ch = find_event(ex, "하원")
+    shot = find_event(ex, "견학")
+    checks.append(("버그1: '12/9' 슬래시 날짜 → 2026-12-09 16:00 인식",
+                   bool(ch) and ch["when"].startswith("2026-12-09 16:00")))
+    checks.append(("버그1: '12/9'가 변경·마감(D-8)으로 잡힘",
+                   bool(ch) and ch["kind"] == "변경" and ch.get("deadline") is True and ch["d_day"] == "D-8"))
+    checks.append(("버그1: 연도 포함 '2026/12/15'도 인식(오후 2시 → 14:00)",
+                   bool(shot) and shot["when"].startswith("2026-12-15 14:00")))
+
+    # 2) 날짜 선행 줄
+    ed = tools.call_tool("extract_deadlines", {"text": LEAD_TEXT, "base_date": BASE})
+    milk = find_event(ed, "우유급식비")
+    week = find_event(ed, "상담 주간")
+    checks.append(("버그2: '12월 11일 금요일 우유급식비 납부' → 일정명 '우유급식비 납부'",
+                   bool(milk) and milk["label"] == "우유급식비 납부"))
+    checks.append(("버그2: 날짜 12/11·종류 납부·마감 true",
+                   bool(milk) and milk["when"].startswith("2026-12-11")
+                   and milk["kind"] == "납부" and milk.get("deadline") is True))
+    checks.append(("버그2: 날짜 선행 줄이어도 윗줄 제목을 가져오지 않음(상담 주간)",
+                   bool(week) and week["label"] == "학부모 상담 주간 시작"))
+
+    # 3) analysis 재사용 파이프라인
+    parsed = tools.call_tool("parse_notice", {"text": s4_text, "base_date": BASE})
+    direct = tools.call_tool("extract_deadlines", {"text": s4_text, "base_date": BASE})
+    reuse = tools.call_tool("extract_deadlines", {"analysis": parsed, "base_date": BASE})
+    same = [tuple(e[k] for k in ("label", "when", "d_day")) for e in direct["events"]] == [
+        tuple(e[k] for k in ("label", "when", "d_day")) for e in (reuse.get("events") or [])]
+    checks.append(("버그3: parse_notice 결과를 analysis로 → ValueError 없이 같은 일정 5건",
+                   reuse.get("ok") is True and same and len(reuse["events"]) == 5))
+    c_reuse = tools.call_tool("build_checklist", {"analysis": parsed, "base_date": BASE})
+    checks.append(("버그3: parse_notice 결과로 체크리스트도 이어서 생성",
+                   c_reuse.get("ok") is True and c_reuse.get("total", 0) > 0))
+    one = tools.call_tool("analyze_notice", {"text": s4_text, "base_date": BASE})
+    e2 = tools.call_tool("extract_deadlines", {"analysis": one, "base_date": BASE})
+    checks.append(("버그3: analyze_notice·extract_deadlines 결과도 analysis로 재사용",
+                   e2.get("ok") is True and len(e2["events"]) >= 2))
+
+    # 4) export 중복 연산 제거 (ics_mod.build 호출 횟수)
+    orig_build = ics_mod.build
+    counter = {"n": 0}
+
+    def _spy(*a, **kw):
+        counter["n"] += 1
+        return orig_build(*a, **kw)
+
+    ics_mod.build = _spy
+    try:
+        calls = {}
+        for mode in ("none", "compact", "full"):
+            counter["n"] = 0
+            tools.call_tool("export_ics_calendar", {"text": s1_text, "base_date": BASE, "ics": mode})
+            calls[mode] = counter["n"]
+    finally:
+        ics_mod.build = orig_build
+    checks.append(("버그4: export_ics_calendar가 ics 모드별로 ICS를 1회만 계산", set(calls.values()) == {1}))
+
+    # 5) SIGTERM·Content-Length 방어
+    defense = defense_smoke()
+    checks.append(("버그5: 1MB 초과 본문 → 413으로 거절하고 서버 생존",
+                   defense["status"] == 413 and defense["alive"]))
+    sig = sigterm_smoke()
+    checks.append(("버그5: SIGTERM에 데드락 없이 종료(5초 이내)", sig["exited"] and sig["seconds"] < 5))
+
+    # 6) 작은 어긋남·데드코드
+    full4 = tools.run_all({"text": s4_text, "base_date": BASE})
+    reserves = [e for e in full4["events"] if e.get("reserve")]
+    checks.append(("버그6: 우천 순연을 '예비일'로 구분",
+                   len(reserves) == 1 and reserves[0]["kind_label"] == "예비일" and not reserves[0]["is_deadline"]))
+    prep = [it for it in full4["checklist"]["items"] if it["category"] in ("준비물", "복장")]
+    checks.append(("버그6: 준비물 기한 = 행사 전날(2026-12-09, 시각 없음)",
+                   bool(prep) and all(it["due"] == "2026-12-09" and it["due_time"] is None for it in prep)))
+    conf = [it for it in full4["checklist"]["items"] if it["category"] == "확인"]
+    checks.append(("버그6: 확인(유의사항) 항목에 관련 행사일 기한 연결",
+                   bool(conf) and all(it["due"] for it in conf)))
+    kakao_none = tools.call_tool("export_ics_calendar", {"text": s1_text, "base_date": BASE})
+    checks.append(("버그6: ics none 응답은 카톡 마지막 줄을 '첨부'로 말하지 않음",
+                   "첨부" not in kakao_none["kakao_text"] and 'ics:"compact"' in kakao_none["kakao_text"]))
+    checks.append(("버그6: classify_doc_type 반환값 정리(문자열 1개)",
+                   isinstance(extract.classify_doc_type(s1_text), str)))
+
+    # 기능1) analyze_notice 원샷
+    an = tools.call_tool("analyze_notice", {"text": s1_text, "base_date": BASE})
+    checks.append(("기능1: analyze_notice 한 번에 요약·일정·긴급·체크리스트·링크·지문",
+                   an["ok"] and an["document"]["summary"] and an["events"] and an["urgent"]
+                   and an["todo"] and an["links"] and an["fingerprint"]))
+    full1 = tools.run_all({"text": s1_text, "base_date": BASE})
+    urg_all = full1["checklist"].get("urgent") or []
+    checks.append(("기능1: D-0~D-3 긴급 항목 4건 분리(s1 전체 체크리스트)",
+                   len(urg_all) == 4 and {u["d_day"] for u in urg_all} == {"D-1", "D-3"}))
+    checks.append(("기능1: 원샷 응답의 urgent는 D-0~D-3만",
+                   bool(an["urgent"]) and {u["d_day"] for u in an["urgent"]} <= {"D-DAY", "D-1", "D-2", "D-3"}))
+    checks.append(("기능1: 기본 응답 <= 2,000자", len(json.dumps(an, ensure_ascii=False)) <= SIZE_LIMIT))
+    heavy = [f"{sid}{flags}" for sid, fname, _ in SAMPLES for flags in ({}, {"kakao": True}, {"links": False}, {"links": True, "kakao": True})
+             for r in [tools.call_tool("analyze_notice", {"text": read(fname), "base_date": BASE, **flags})]
+             if not r.get("ok") or len(json.dumps(r, ensure_ascii=False)) > SIZE_LIMIT]
+    checks.append(("기능1: 샘플 5종 × 옵션 4종 모두 <= 2,000자", not heavy))
+    nl = tools.call_tool("analyze_notice", {"text": s1_text, "base_date": BASE, "links": False, "kakao": True})
+    checks.append(("기능1: links:false=링크 없음 · kakao:true=카톡 문구 포함",
+                   nl["links"] == [] and "📌" in nl["kakao_text"]))
+    runs = [tools.call_tool("analyze_notice", {"text": s1_text, "base_date": BASE}) for _ in range(5)]
+    checks.append(("기능1: analyze_notice 5회 재실행 지문 동일", len({r["fingerprint"] for r in runs}) == 1))
+
+    # 기능2) 상대 날짜
+    er = tools.call_tool("extract_deadlines", {"text": REL_TEXT, "base_date": BASE})
+    tmrw = find_event(er, "준비물")
+    fri = find_event(er, "참가비")
+    mon = find_event(er, "운영위원회")
+    same_day = find_event(er, "참관")
+    today = find_event(er, "회신서")
+    checks.append(("기능2: '내일' = 2026-12-02 (D-1)", bool(tmrw) and tmrw["when"].startswith("2026-12-02") and tmrw["d_day"] == "D-1"))
+    checks.append(("기능2: '이번 주 금요일' = 2026-12-04 (5,000원 금액 안 죽임)",
+                   bool(fri) and fri["when"].startswith("2026-12-04") and fri["label"] == "참가비 5,000원 납부"))
+    checks.append(("기능2: '다음 주 월요일' = 2026-12-07 09:30", bool(mon) and mon["when"].startswith("2026-12-07 09:30")))
+    checks.append(("기능2: '당일 오전 9시' = 행사일 12/10 09:00", bool(same_day) and same_day["when"].startswith("2026-12-10 09:00")))
+    checks.append(("기능2: '오늘 18:00' = 2026-12-01 18:00", bool(today) and today["when"].startswith("2026-12-01 18:00")))
+    checks.append(("기능2: '오늘의 날씨' 같은 문장은 일정으로 만들지 않음",
+                   not any("날씨" in e["label"] for e in er["events"])))
+
+    # 기능3) 신청 링크·계좌 마스킹
+    lp = tools.call_tool("parse_notice", {"text": LINK_TEXT, "base_date": BASE})
+    lc = tools.call_tool("build_checklist", {"text": LINK_TEXT, "base_date": BASE})
+    acc = (lp["document"].get("accounts") or [None])[0]
+    acc_text = acc["masked"] if isinstance(acc, dict) else (acc or "")
+    checks.append(("기능3: 구글폼 신청 URL 추출", any("forms.gle" in u for u in lp["document"].get("links", []))))
+    checks.append(("기능3: 체크리스트에 신청 링크 연결", any("forms.gle" in (u or "") for u in (lc.get("links") or []))))
+    checks.append(("기능3: 계좌는 끝 4자리만(***-***-**9012)",
+                   acc_text.endswith("9012") and acc_text.count("*") >= 4))
+    payload = json.dumps([lp, lc], ensure_ascii=False)
+    checks.append(("기능3: 응답에 원문 계좌번호(123-456-789012) 미노출", "123-456-789012" not in payload))
+
+    # 기능4) diff 장소·유의사항
+    new_s4 = s4_text.replace(
+        "수원 어린이생태체험관 (집결: 어린이집 앞 주차장 09:10)",
+        "수원 자연학습원 (집결: 어린이집 정문 09:20)",
+    ).replace("12. 17.(목)로 순연", "12. 18.(금)로 순연")
+    dv = tools.call_tool("diff_notices", {"old_text": s4_text, "new_text": new_s4, "base_date": BASE})
+    checks.append(("기능4: 장소(집결) 변경 감지",
+                   (dv["venue"]["changed"] or {}).get("after", "").startswith("수원 자연학습원")))
+    checks.append(("기능4: 유의사항(우천 순연) 변경 감지",
+                   len(dv["cautions"]["changed"]) == 1 and "12. 18." in dv["cautions"]["changed"][0]["after"]))
+    checks.append(("기능4: 바뀐 점 3가지·요약에 장소·유의사항 포함",
+                   dv["change_count"] == 3 and "장소 변경" in dv["summary"] and "유의사항 변경" in dv["summary"]))
+    checks.append(("기능4: diff 응답 <= %d자" % DIFF_SIZE_LIMIT,
+                   len(json.dumps(dv, ensure_ascii=False)) <= DIFF_SIZE_LIMIT))
+
+    # 기능5) 긴급(D-0~D-3) 묶음
+    bc = tools.call_tool("build_checklist", {"text": s1_text, "base_date": BASE})
+    checks.append(("기능5: build_checklist urgent에 D-0~D-3만",
+                   bool(bc["urgent"]) and bc["urgent_count"] == len(bc["urgent"])
+                   and all(u["d_day"] in ("D-DAY", "D-1", "D-2", "D-3") for u in bc["urgent"])))
+    checks.append(("기능5: urgent 항목은 체크리스트 목록에도 그대로 있음",
+                   {u["item"] for u in bc["urgent"]} <= {it["item"] for it in bc["items"]}))
+    return checks
+
+
+def defense_smoke() -> dict:
+    """1MB 넘는 본문을 보내면 413으로 거절하고 서버가 살아 있는지."""
+    import socket
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    status, alive = 0, False
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        s.sendall(
+            b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+            b"Content-Length: 2000000\r\n\r\n"
+        )
+        first = s.recv(4096).decode("utf-8", errors="replace")
+        status = int(first.split(" ")[1]) if first.startswith("HTTP/") else 0
+        s.close()
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+            alive = json.load(r).get("ok") is True
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    return {"status": status, "alive": alive}
+
+
+def sigterm_smoke() -> dict:
+    """SIGTERM을 보냈을 때 serve_forever 교착 없이 끝나는지(실제 프로세스)."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "chaenggim.server", "--http", "--port", str(port)],
+        cwd=HERE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    ok_health = False
+    for _ in range(60):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
+                ok_health = json.load(r).get("ok") is True
+            break
+        except Exception:  # noqa: BLE001 - 아직 뜨지 않았을 수 있다
+            time.sleep(0.1)
+    started = time.time()
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+        exited, seconds = True, time.time() - started
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+        exited, seconds = False, time.time() - started
+    return {"exited": exited and ok_health, "seconds": seconds}
+
+
+def _free_port() -> int:
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
 
 
 def run_sample(sid: str, fname: str):
@@ -543,11 +804,15 @@ def main() -> int:
     smoke = mcp_smoke()
     all_ok &= all([smoke["init_ok"], smoke["call_ok"], smoke["fp_match"], smoke["unknown_tool_error"]])
     web = http_smoke()
-    all_ok &= web["health_ok"] and web["analyze_ok"] and web["tools"] == 5 and web["diff_ok"]
+    all_ok &= web["health_ok"] and web["analyze_ok"] and web["tools"] == EXPECTED_TOOLS and web["diff_ok"]
 
     extra, size_rows = extra_checks()
     extra_passed = sum(1 for _, ok in extra if ok)
     all_ok &= extra_passed == len(extra)
+
+    v13 = v13_checks()
+    v13_passed = sum(1 for _, ok in v13 if ok)
+    all_ok &= v13_passed == len(v13)
 
     lines = lines[:6] + [
         "## 요약",
@@ -565,6 +830,12 @@ def main() -> int:
         "| --- | --- |",
     ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in extra] + [
         "",
+        f"## v1.3 버그 수정 6건 · 신규 기능 5건 검증 ({v13_passed}/{len(v13)})",
+        "",
+        "| 검증 항목 | 결과 |",
+        "| --- | --- |",
+    ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v13] + [
+        "",
         "## 도구 응답 길이(에이전트에게 돌아가는 JSON, 글자 수)",
         "",
         "| 샘플 | " + " | ".join(TOOL_NAMES) + " |",
@@ -579,7 +850,7 @@ def main() -> int:
         "## MCP 프로토콜 stdio 왕복",
         "",
         f"- initialize → serverInfo.name = chaenggim: {'✅' if smoke['init_ok'] else '❌'}",
-        f"- tools/list → {', '.join(smoke['tools'])} ({'✅ 5종' if len(smoke['tools']) == 5 else '❌'})",
+        f"- tools/list → {', '.join(smoke['tools'])} ({'✅ %d종' % EXPECTED_TOOLS if len(smoke['tools']) == EXPECTED_TOOLS else '❌'})",
         f"- tools/call parse_notice → isError=false: {'✅' if smoke['call_ok'] else '❌'}",
         f"- 같은 입력의 지문이 직접 호출과 동일: {'✅' if smoke['fp_match'] else '❌'}",
         f"- 없는 도구 호출 → isError=true(죽지 않음): {'✅' if smoke['unknown_tool_error'] else '❌'}",
@@ -587,7 +858,7 @@ def main() -> int:
         "## HTTP 운영 엔드포인트(빌더 배포 형상) 왕복",
         "",
         f"- GET /health → ok=true: {'✅' if web['health_ok'] else '❌'}",
-        f"- POST /mcp tools/list → 도구 {web['tools']}종: {'✅' if web['tools'] == 5 else '❌'}",
+        f"- POST /mcp tools/list → 도구 {web['tools']}종: {'✅' if web['tools'] == EXPECTED_TOOLS else '❌'}",
         f"- POST /mcp tools/call diff_notices → ok=true: {'✅' if web['diff_ok'] else '❌'}",
         f"- POST /api/analyze → ok=true, 지문 `{str(web['fingerprint']).split(':')[-1][:8]}`: {'✅' if web['analyze_ok'] else '❌'}",
         "",

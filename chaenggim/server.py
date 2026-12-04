@@ -22,6 +22,7 @@ import json
 import os
 import signal
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -30,12 +31,15 @@ from . import agent, tools
 
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18")
 LATEST_PROTOCOL = "2025-06-18"
+# 요청 본문 상한 1MB — 이보다 큰 본문은 읽지 않고 돌려보낸다(메모리·연결 보호).
+MAX_BODY_BYTES = 1024 * 1024
 SERVER_INFO = {"name": "chaenggim", "title": "챙김 — 안내문 정리 MCP", "version": __version__}
 INSTRUCTIONS = (
     "한국어 안내문·공고문 원문을 넣으면 일정·마감(D-day)·준비물·제출서류·납부를 정리합니다. "
     "유치원·어린이집 알림장(키즈노트), 초등학교 가정통신문(e알리미·하이클래스)까지 모두 지원하며, "
     "기준일(base_date, YYYY-MM-DD)을 반드시 넘기면 같은 문서는 몇 번을 실행해도 같은 결과(지문)가 나옵니다. "
-    "도구는 parse_notice → extract_deadlines → build_checklist → export_ics_calendar 순서로 이어 쓸 수 있고, "
+    "보통은 analyze_notice 하나로 요약·일정·마감·체크리스트·긴급 할 일·캘린더 링크를 한 번에 받고, "
+    "상세가 필요하면 parse_notice → extract_deadlines → build_checklist → export_ics_calendar 순서로 이어 쓰면 됩니다. "
     "이전 안내문과 바뀐 점은 old_text·new_text를 diff_notices로 넘겨 비교합니다."
 )
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -159,15 +163,26 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, frame, "text/event-stream; charset=utf-8", {"Cache-Control": "no-cache"})
         return self._send(200, body, "application/json; charset=utf-8")
 
-    def _read_json(self):
-        length = int(self.headers.get("Content-Length") or 0)
+    def _read_json(self) -> tuple[object, str]:
+        """(payload, 상태) — 상태는 ok·empty·bad·too_large."""
+        raw_len = self.headers.get("Content-Length")
+        try:
+            length = int(raw_len or 0)
+        except (TypeError, ValueError):
+            return None, "bad"
+        if length < 0:
+            return None, "bad"
+        if length > MAX_BODY_BYTES:
+            # 본문을 읽지 않고 바로 끊는다(읽으면 그만큼 메모리를 쓴다).
+            self.close_connection = True
+            return None, "too_large"
         raw = self.rfile.read(length) if length else b""
         if not raw:
-            return None, False
+            return None, "empty"
         try:
-            return json.loads(raw.decode("utf-8")), True
+            return json.loads(raw.decode("utf-8")), "ok"
         except (UnicodeDecodeError, json.JSONDecodeError):
-            return None, False
+            return None, "bad"
 
     def log_message(self, fmt, *args):  # 원문·헤더 값은 남기지 않는다
         sys.stderr.write("[chaenggim] " + (fmt % args) + "\n")
@@ -229,10 +244,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         path = urlparse(self.path).path
-        payload, ok = self._read_json()
+        payload, body_state = self._read_json()
+
+        if body_state == "too_large":
+            return self._json(413, {
+                "ok": False,
+                "error": {"code": "payload_too_large",
+                          "message": f"요청 본문은 {MAX_BODY_BYTES}바이트(1MB)까지 받습니다"},
+            })
 
         if path == "/mcp":
-            if not ok:
+            if body_state != "ok":
                 return self._json(400, {"jsonrpc": "2.0", "id": None,
                                         "error": {"code": -32700, "message": "Parse error"}})
             try:
@@ -284,13 +306,18 @@ def serve_stdio() -> None:
 def serve_http(port: int) -> None:
     httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     httpd.daemon_threads = True
+    serving = threading.Event()
+    stopping = threading.Event()
 
     def _stop(signum, frame):  # noqa: ARG001
         sys.stderr.write(f"[chaenggim] signal {signum} → shutdown\n")
-        try:
-            httpd.shutdown()
-        except Exception:  # noqa: BLE001
-            pass
+        sys.stderr.flush()
+        stopping.set()
+        if serving.is_set():
+            # httpd.shutdown()은 serve_forever() 스레드가 끝나기를 기다린다.
+            # 신호 핸들러는 메인(=serve_forever) 스레드에서 돌기 때문에 그 자리에서 부르면 교착된다.
+            # 별도 스레드에 넘기면 serve_forever가 빠져나오면서 종료된다.
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -300,9 +327,14 @@ def serve_http(port: int) -> None:
 
     sys.stderr.write(f"[chaenggim] listening on 0.0.0.0:{port} (MCP: POST /mcp · health: /health)\n")
     sys.stderr.flush()
+    if stopping.is_set():
+        httpd.server_close()
+        return
+    serving.set()
     try:
-        httpd.serve_forever()
+        httpd.serve_forever(poll_interval=0.2)
     finally:
+        serving.clear()
         httpd.server_close()
 
 

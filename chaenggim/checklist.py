@@ -1,4 +1,12 @@
-"""일정·준비물·서류·납부를 '오늘 무엇을 해야 하는지' 순서의 체크리스트로 바꾼다."""
+"""일정·준비물·서류·납부를 '오늘 무엇을 해야 하는지' 순서의 체크리스트로 바꾼다.
+
+v1.3
+- 준비물·복장 기한은 행사 당일이 아니라 **행사 전날**로 잡는다(전날 미리 챙기는 것이 목적).
+- 확인(유의사항) 항목도 관련 행사일·마감에 기한을 붙인다.
+- 신청 링크(구글폼·네이버폼·공식 URL)를 신청 항목에 연결하고,
+  입금 계좌는 끝자리만 남긴 마스킹 값으로만 표시한다.
+- D-0~D-3 항목을 urgent로 따로 묶는다.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +20,7 @@ CAT_ORDER = {"서류": 0, "신청": 1, "납부": 2, "일정": 3, "준비물": 4,
 
 NOTE_PAY_AUTO = "출금일 전 계좌 잔액 확인"
 NOTE_PAY_MANUAL = "입금 후 확인증 보관"
+URGENT_DAYS = 3
 
 
 def _due_key(ev: dict) -> tuple[str, str]:
@@ -42,10 +51,18 @@ def _is_auto_pay(item: dict) -> bool:
     return any(k in haystack for k in PAY_AUTO_KW)
 
 
+def _day_before(date_iso: str) -> str:
+    return (dt.date.fromisoformat(date_iso) - dt.timedelta(days=1)).isoformat()
+
+
 def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
     events = document["deadlines"]
     items = document["items"]
     cautions = document["cautions"]
+    # build(a, …)의 첫 인자는 해석 결과 전체다(문서 정보는 a["document"]).
+    doc_meta = document.get("document") or {}
+    links = doc_meta.get("links") or []
+    accounts = doc_meta.get("accounts") or []
     base = dt.date.fromisoformat(base_date)
 
     sub = _earliest(events, ("submission",))
@@ -56,7 +73,15 @@ def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
 
     doc_due = sub or app or last
     pay_due = pay or sub or last
-    prep_due = happening or last
+    # 준비물은 행사 당일이 아니라 '행사 전날'까지 챙긴다.
+    prep_date: str | None = None
+    prep_source: str | None = None
+    if happening:
+        prep_date = _day_before(happening["start"])
+        prep_source = f"{happening['label']} 전날"
+    elif last:
+        prep_date = last["end"]
+        prep_source = last["label"]
 
     rows: list[dict] = []
 
@@ -68,23 +93,36 @@ def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
             due = pay_due
             note = NOTE_PAY_AUTO if _is_auto_pay(it) else NOTE_PAY_MANUAL
         elif it["category"] in ("준비물", "복장"):
-            due = prep_due
+            due = None
             note = "행사 전날 미리 챙기기"
         else:
             due = last
             note = ""
+        if it["category"] in ("준비물", "복장"):
+            due_date, due_time, due_source = prep_date, None, prep_source
+        else:
+            due_date, due_time = _due_of(due)
+            due_source = due["label"] if due else None
         rows.append(
             {
                 "label": it["label"],
                 "category": it["category"],
                 "required": it["required"],
-                "due": _due_of(due)[0],
-                "due_time": _due_of(due)[1],
-                "due_source": due["label"] if due else None,
+                "due": due_date,
+                "due_time": due_time,
+                "due_source": due_source,
                 "note": note,
                 "source": it["source"],
             }
         )
+
+    # 납부 항목에는 계좌 안내를 붙인다(원문 계좌 대신 끝자리 마스킹).
+    if accounts:
+        acc = accounts[0]
+        label = ((acc.get("bank") or "") + " " + acc["masked"]).strip()
+        for r in rows:
+            if r["category"] == "납부":
+                r["account"] = f"{label} (원문 계좌 확인)"
 
     for ev in events:
         if ev["kind"] in ("application", "change"):
@@ -99,6 +137,32 @@ def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
                     "due_source": ev["label"],
                     "note": ev["kind_label"],
                     "source": ev["source"],
+                }
+            )
+
+    # 온라인 신청 링크는 신청 항목에 붙이고, 신청 항목이 없으면 새로 하나 만든다.
+    if links:
+        link = links[0]
+        target = next((r for r in rows if r["category"] == "신청"), None)
+        if target is not None:
+            target["link"] = link["url"]
+            if "온라인 신청" not in (target.get("note") or ""):
+                target["note"] = (
+                    f"{target['note']} · 온라인 신청" if target.get("note") else "온라인 신청"
+                )
+        else:
+            due = app or sub or last
+            rows.append(
+                {
+                    "label": "신청 링크 접속",
+                    "category": "신청",
+                    "required": True,
+                    "due": _due_of(due)[0],
+                    "due_time": _due_of(due)[1],
+                    "due_source": due["label"] if due else None,
+                    "note": "온라인 신청",
+                    "link": link["url"],
+                    "source": {"line": link.get("line"), "quote": link["label"]},
                 }
             )
 
@@ -117,7 +181,8 @@ def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
                 }
             )
 
-    confirm_due = None
+    # 유의사항은 관련 행사일·마감에 붙여 '언제까지 지켜야 하는지'를 보이게 한다.
+    confirm_due = happening or sub or app or last
     for c in cautions[:max_cautions]:
         rows.append(
             {
@@ -144,25 +209,41 @@ def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
     out = []
     for n, r in enumerate(rows, start=1):
         dd = D.d_day(base, r["due"]) if r["due"] else None
-        out.append(
-            {
-                "id": f"C{n:02d}",
-                "label": r["label"],
-                "category": r["category"],
-                "required": r["required"],
-                "due": r["due"],
-                "due_time": r["due_time"],
-                "d_day": dd["label"] if dd else None,
-                "due_days": dd["days"] if dd else None,
-                "due_source": r["due_source"],
-                "note": r["note"],
-                "source": r["source"],
-            }
-        )
+        row = {
+            "id": f"C{n:02d}",
+            "label": r["label"],
+            "category": r["category"],
+            "required": r["required"],
+            "due": r["due"],
+            "due_time": r["due_time"],
+            "d_day": dd["label"] if dd else None,
+            "due_days": dd["days"] if dd else None,
+            "due_source": r["due_source"],
+            "note": r["note"],
+            "source": r["source"],
+        }
+        if r.get("link"):
+            row["link"] = r["link"]
+        if r.get("account"):
+            row["account"] = r["account"]
+        out.append(row)
 
     counts = {}
     for r in out:
         counts[r["category"]] = counts.get(r["category"], 0) + 1
+
+    urgent = [
+        {
+            "id": r["id"],
+            "item": r["label"],
+            "cat": r["category"],
+            "due": r["due"],
+            "due_time": r["due_time"],
+            "d_day": r["d_day"],
+        }
+        for r in out
+        if r["due_days"] is not None and 0 <= r["due_days"] <= URGENT_DAYS
+    ]
 
     return {
         "base_date": base.isoformat(),
@@ -170,4 +251,6 @@ def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
         "counts": counts,
         "total": len(out),
         "earliest": out[0]["due"] if out else None,
+        "urgent": urgent,
+        "urgent_count": len(urgent),
     }
