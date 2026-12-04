@@ -26,12 +26,12 @@ def reply_markdown(result: dict) -> str:
 
     lines.append("### 📅 일정")
     for ev in events:
-        t = f" {ev['start_time']}" if ev["start_time"] else ""
         span = fmt_date(ev["start"], ev["start_time"])
         if ev["end"] != ev["start"]:
             span += " ~ " + fmt_date(ev["end"], ev["end_time"])
         mark = "⏰" if ev["is_deadline"] else ("☔" if ev.get("reserve") else "•")
-        lines.append(f"- {mark} **{ev['d_day']}** {span} — {ev['label']} ({ev['kind_label']})")
+        repeat = f" · {ev['recurrence']['text']}" if ev.get("recurrence") else ""
+        lines.append(f"- {mark} **{ev['d_day']}** {span} — {ev['label']} ({ev['kind_label']}){repeat}")
     lines.append("")
 
     if check.get("items"):

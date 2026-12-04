@@ -34,11 +34,28 @@ GUIDE = (
 )
 
 
-def load_sample(n: str) -> tuple[str, str]:
+# 시연 '안내문 비교' 탭용 수정본 — 샘플4를 v1.2 검증과 같은 편집으로 바꿔 둔다.
+REVISED_EDITS = (
+    ("2026. 12. 10.(목) 09:30 ~ 14:00", "2026. 12. 11.(금) 10:00 ~ 15:00"),
+    ("수원 어린이생태체험관 (집결: 어린이집 앞 주차장 09:10)",
+     "수원 자연학습원 (집결: 어린이집 정문 09:20)"),
+    ("320,000원", "350,000원"),
+    (", 개인 우비", ""),
+    ("알레르기 조사서 1부", "알레르기 조사서 1부, 비상연락처 확인서 1부"),
+    ("12. 17.(목)로 순연", "12. 18.(금)로 순연"),
+)
+
+
+def load_sample(n: str, revised: bool = False) -> tuple[str, str]:
     for key, fname, label in SAMPLES:
         if key == n:
             with open(os.path.join(SAMPLE_DIR, fname), encoding="utf-8") as f:
-                return f.read(), label
+                body = f.read()
+            if revised:
+                for before, after in REVISED_EDITS:
+                    body = body.replace(before, after)
+                label = label + " 수정본"
+            return body, label
     raise FileNotFoundError(n)
 
 

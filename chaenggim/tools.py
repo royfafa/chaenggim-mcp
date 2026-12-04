@@ -187,7 +187,7 @@ def _coerce_event(row: dict) -> dict | None:
     except ValueError:
         return None
     is_deadline = bool(row.get("is_deadline", row.get("deadline", kind in ("application", "change", "submission", "payment"))))
-    return {
+    event = {
         "id": row.get("id") or "",
         "label": label,
         "kind": kind,
@@ -204,6 +204,18 @@ def _coerce_event(row: dict) -> dict | None:
         "source": row.get("source") or {"line": None, "quote": ""},
         "assumptions": row.get("assumptions") or [],
     }
+    # 반복 일정(RRULE)은 앞 도구 결과를 그대로 이어받을 때도 잃지 않는다.
+    if row.get("rrule"):
+        event["rrule"] = str(row["rrule"])
+        rec = row.get("recurrence")
+        event["recurrence"] = rec if isinstance(rec, dict) else {
+            "freq": str(row["rrule"]).split(";", 1)[0].replace("FREQ=", ""),
+            "interval": 1,
+            "days": [],
+            "by_month_day": None,
+            "text": "반복",
+        }
+    return event
 
 
 def _coerce_item(row: dict) -> dict | None:
@@ -421,6 +433,10 @@ def _event_row(ev: dict) -> dict:
         row["deadline"] = True
     if ev.get("reserve"):
         row["reserve"] = True
+    if ev.get("rrule"):
+        # 반복 일정: 첫 발생일이 when에 오고, 반복 규칙은 rrule(기계용)·repeat(사람용).
+        row["rrule"] = ev["rrule"]
+        row["repeat"] = (ev.get("recurrence") or {}).get("text") or "반복"
     return row
 
 
@@ -440,6 +456,9 @@ def extract_deadlines(args: dict) -> dict:
             row["past"] = True
         if ev["reserve"]:
             row["reserve"] = True
+        if ev.get("rrule"):
+            row["rrule"] = ev["rrule"]
+            row["repeat"] = (ev.get("recurrence") or {}).get("text") or "반복"
         events.append(row)
     nxt = full["next"]
     body = {
@@ -581,6 +600,8 @@ def _diff_warnings(result: dict) -> list[str]:
 MERGE_EVENTS_MAX = 6
 MERGE_URGENT_MAX = 6
 MERGE_LINKS_MAX = 1
+# 문서별 준비물 한 줄 폭 — 글자 중간에서 끊지 않고 항목 단위로 자른다.
+MERGE_SUPPLY_MAX = 45
 
 
 def merge_notices(args: dict) -> dict:
@@ -618,7 +639,7 @@ def merge_notices(args: dict) -> dict:
         })
         for ev in a["deadlines"]:
             anchor = ev["end"] if ev["is_deadline"] else ev["start"]
-            events.append({
+            row = {
                 "doc": idx,
                 "label": ev["label"],
                 "kind": ev["kind_label"],
@@ -629,7 +650,10 @@ def merge_notices(args: dict) -> dict:
                 "start_time": ev["start_time"],
                 "deadline": ev["is_deadline"],
                 "event_id": ev["id"],
-            })
+            }
+            if ev.get("rrule"):
+                row["rrule"] = ev["rrule"]
+            events.append(row)
         check = cl.build(a, base_date)
         groups: dict[tuple, list[dict]] = {}
         for it in check["items"]:
@@ -652,7 +676,7 @@ def merge_notices(args: dict) -> dict:
         supply_labels = [it["label"] for it in a["items"] if it["category"] in SUPPLY_CATS]
         supply_count += len(supply_labels)
         if supply_labels:
-            supplies.append({"doc": idx, "items": ", ".join(supply_labels)[:45]})
+            supplies.append({"doc": idx, "items": _list_line(supply_labels, MERGE_SUPPLY_MAX), "count": len(supply_labels)})
         if a["deadlines"]:
             fp = util.fingerprint({"document": a["document"], "deadlines": a["deadlines"],
                                    "base_date": base_date})
@@ -696,7 +720,8 @@ def merge_notices(args: dict) -> dict:
         ],
         "events": [
             {"doc": e["doc"], "label": e["label"], "when": e["when"],
-             "d_day": e["d_day"], **({"deadline": True} if e["deadline"] else {})}
+             "d_day": e["d_day"], **({"deadline": True} if e["deadline"] else {}),
+             **({"rrule": e["rrule"]} if e.get("rrule") else {})}
             for e in shown_events
         ],
         "supplies": supplies,
@@ -795,7 +820,8 @@ def analyze_notice(args: dict) -> dict:
     checklist = _full_checklist(a, base_date, src).get("checklist") or {}
     doc = a["document"]
 
-    events = [_event_row(ev) for ev in deadlines["events"][:4]]
+    events_all = deadlines["events"]
+    events = [_event_row(ev) for ev in events_all[:ANALYZE_EVENTS_MAX]]
     counts = {
         "events": deadlines["counts"]["total"],
         "deadlines": deadlines["counts"]["hard"],
@@ -830,6 +856,10 @@ def analyze_notice(args: dict) -> dict:
         picked = [g for g in export["google_links"] if g["event_id"] in deadline_ids] or export["google_links"][:2]
         calendar_links = [{"label": g["label"], "url": g["url"], "event_id": g["event_id"]} for g in picked[:1]]
 
+    warnings = _compact_warnings(a["warnings"])
+    if len(events_all) > len(events):
+        # 잘렸다는 사실을 숫자로 밝힌다(나머지는 extract_deadlines·문서별 도구에서 확인).
+        warnings.append(f"일정 {len(events)}건만 표시(전체 {len(events_all)}건)")
     body = {
         "document": {
             "title": doc["title"],
@@ -850,7 +880,7 @@ def analyze_notice(args: dict) -> dict:
         "todo": todo,
         "calendar_links": calendar_links,
         "filename": filename,
-        "warnings": _compact_warnings(a["warnings"]),
+        "warnings": warnings,
     }
     if want_kakao and export.get("ok"):
         body["kakao_text"] = export["kakao_text"]
@@ -863,6 +893,8 @@ SUPPLY_CATS = ("준비물", "복장")
 # 일정 항목은 events 목록에 그대로 담기므로 원샷 응답의 todo에서는 다시 쓰지 않는다.
 TODO_SKIP_CATS = ("일정",)
 GROUP_LINE_MAX = 90
+# 원샷 응답에 담는 일정 개수 — 넘치면 '일정 4건만 표시(전체 N건)' 경고를 함께 보낸다.
+ANALYZE_EVENTS_MAX = 4
 
 # 원샷 응답에서 한 줄로 묶어도 되는 일반 안내 경고(문서 해석 결과를 다시 말할 뿐인 것).
 _GENERIC_WARNINGS = (
@@ -962,17 +994,32 @@ def _urgent_rows(items: list[dict]) -> list[dict]:
 
 
 def _group_line(cat: str, labels: list[str]) -> str:
-    """'서류 3개: A, B, C' — 항목 이름은 중간에서 자르지 않고 통째로 넣는다."""
+    """'서류 3개: A, B, C' — 항목 이름은 중간에서 자르지 않고 통째로 넣는다.
+
+    폭을 넘으면 담은 것만 적고 '외 N개'로 남은 개수를 밝혀 누락이 없음을 보인다.
+    """
     head = f"{cat} {len(labels)}개: "
-    names = ", ".join(_bare_label(labels))
-    if len(head + names) <= GROUP_LINE_MAX:
-        return head + names
+    return head + _list_line(labels, GROUP_LINE_MAX - len(head))
+
+
+def _list_line(labels: list[str], limit: int) -> str:
+    """항목 단위로 자르고 '외 N개'를 붙인다(글자 중간에서 끊지 않는다)."""
+    names = _bare_label(labels)
+    joined = ", ".join(names)
+    if len(joined) <= limit:
+        return joined
     keep: list[str] = []
-    for name in _bare_label(labels):
-        if len(head + ", ".join(keep + [name])) > GROUP_LINE_MAX - 1:
+    for n, name in enumerate(names):
+        left = len(names) - (n + 1)
+        tail = f" 외 {left}개" if left else ""
+        if len(", ".join(keep + [name])) + len(tail) > limit:
             break
         keep.append(name)
-    return head + ", ".join(keep) + "…"
+    left = len(names) - len(keep)
+    if not keep:
+        # 첫 항목부터 긴 경우에도 글자를 반쯤 자르지 않고 개수만 밝힌다.
+        return f"{names[0][:max(0, limit - len(f' 외 {left}개') - 1)]}… 외 {left - 1}개" if left > 1 else names[0][:limit]
+    return ", ".join(keep) + (f" 외 {left}개" if left else "")
 
 
 def _bare_label(labels: list[str]) -> list[str]:
@@ -1109,6 +1156,10 @@ def run_all(args: dict) -> dict:
         "eligibility": a["eligibility"],
         "cautions": a["cautions"],
         "contacts": a["contacts"],
+        "apply_links": [r.get("link") for r in (check.get("checklist") or {}).get("items", []) if r.get("link")][:3],
+        "calendar_links": [
+            {"label": g["label"], "url": g["url"]} for g in (export.get("google_links") or [])[:3]
+        ],
         "ics": export.get("ics"),
         "google_links": export.get("google_links"),
         "kakao_text": export.get("kakao_text"),
@@ -1159,7 +1210,7 @@ TOOLS = [
                 "links": {
                     "type": "boolean",
                     "default": True,
-                    "description": "구글 캘린더 링크 포함 여부(마감 일정 최대 4개)",
+                    "description": "구글 캘린더 링크 포함 여부(마감 일정 최대 1개)",
                 },
                 "kakao": {"type": "boolean", "default": False, "description": "카톡 붙여넣기 문구 포함"},
             },

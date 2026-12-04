@@ -8,18 +8,23 @@
   :root{
     --ink:#17181c; --sub:#5c6270; --line:#e6e8ee; --bg:#f7f8fa;
     --brand:#2f6f4e; --brand-weak:#eaf3ee; --warn:#a4581b; --warn-weak:#fdf3e7;
+    --info:#2b4c8c; --info-weak:#eef2fb;
   }
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--ink);
        font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif;
        -webkit-font-smoothing:antialiased}
-  header{padding:20px 18px 14px;background:#fff;border-bottom:1px solid var(--line)}
+  header{padding:20px 18px 0;background:#fff;border-bottom:1px solid var(--line)}
   header h1{margin:0;font-size:19px;letter-spacing:-.02em}
-  header p{margin:5px 0 0;color:var(--sub);font-size:13px}
+  header p{margin:5px 0 12px;color:var(--sub);font-size:13px}
   .wrap{max-width:920px;margin:0 auto;padding:16px}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap}
+  .tab{border:1px solid var(--line);border-bottom:0;background:#f2f3f7;color:var(--sub);
+       padding:10px 14px;border-radius:10px 10px 0 0;font-size:13px;cursor:pointer;font-weight:600}
+  .tab.on{background:#fff;color:var(--ink);box-shadow:0 -2px 0 var(--brand) inset}
   .card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
   label{display:block;font-size:12px;color:var(--sub);margin-bottom:6px}
-  textarea{width:100%;min-height:190px;padding:12px;border:1px solid var(--line);border-radius:10px;
+  textarea{width:100%;min-height:170px;padding:12px;border:1px solid var(--line);border-radius:10px;
            font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical;background:#fcfcfd}
   input[type=date]{padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:13px inherit}
   .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
@@ -29,7 +34,10 @@
   button:active{transform:translateY(1px)}
   .pill{display:inline-block;padding:3px 8px;border-radius:999px;background:var(--brand-weak);
         color:var(--brand);font-size:11px;font-weight:600}
+  .pill.rep{background:var(--info-weak);color:var(--info)}
+  .pill.dead{background:var(--warn-weak);color:var(--warn)}
   h2{font-size:14px;margin:0 0 10px;letter-spacing:-.01em}
+  h3{font-size:12.5px;margin:14px 0 6px;color:var(--sub);letter-spacing:-.01em}
   table{width:100%;border-collapse:collapse;font-size:13px}
   th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
   th{color:var(--sub);font-weight:600;font-size:11.5px}
@@ -41,7 +49,7 @@
   ul.check li:last-child{border-bottom:0}
   .cat{flex:0 0 auto;min-width:44px;text-align:center;font-size:10.5px;padding:3px 0;border-radius:6px;
        background:#f1f2f6;color:var(--sub);font-weight:600}
-  .cat.서류{background:#eef2fb;color:#2b4c8c}
+  .cat.서류{background:var(--info-weak);color:var(--info)}
   .cat.납부{background:#fdf1ec;color:#9a4a22}
   .cat.준비물{background:var(--brand-weak);color:var(--brand)}
   .cat.확인{background:var(--warn-weak);color:var(--warn)}
@@ -49,11 +57,17 @@
       line-height:1.6;overflow:auto;white-space:pre-wrap}
   .warn{background:var(--warn-weak);border-color:#f3dcc2;color:#6d3d12;font-size:12.5px}
   .fp{font-family:ui-monospace,monospace;font-size:11.5px;color:var(--sub)}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
   .kpi{background:#fbfbfd;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
   .kpi b{display:block;font-size:19px;letter-spacing:-.02em}
   .kpi span{color:var(--sub);font-size:11.5px}
   .hide{display:none}
+  .chg{color:#9a4a22}
+  .add{color:var(--brand)}
+  .del{color:#8c2b2b;text-decoration:line-through}
+  .addr{font-family:ui-monospace,monospace;font-size:12.5px}
+  .split{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media (max-width:640px){.split{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -61,99 +75,255 @@
   <div class="wrap" style="padding:0 2px">
     <h1>챙김 <span class="pill">알림장·가정통신문 → 일정·준비물 정리 MCP</span></h1>
     <p>유치원·어린이집 알림장, 초등학교 가정통신문, 공고문 한 장이면 챙길 것까지 — 같은 문서를 다시 넣으면 같은 결과가 나옵니다.</p>
+    <div class="tabs">
+      <div class="tab on" data-tab="one">① 단건 정리</div>
+      <div class="tab" data-tab="diff">② 안내문 비교</div>
+      <div class="tab" data-tab="merge">③ 여러 안내문 통합</div>
+    </div>
   </div>
 </header>
 
 <div class="wrap">
-  <div class="card">
-    <label for="base">기준일 (D-day 계산, 고정하면 결과가 항상 동일)</label>
-    <div class="row" style="margin-top:0">
-      <input type="date" id="base" value="2026-12-01" />
-      <span class="muted">샘플 문서:</span>
-      <button data-sample="1">① 유치원 가정통신문</button>
-      <button data-sample="2">② 공모전 요강</button>
-      <button data-sample="3">③ 지원사업 공고</button>
-      <button data-sample="4">④ 어린이집 알림장</button>
-      <button data-sample="5">⑤ 초등 가정통신문</button>
-    </div>
-    <label for="text" style="margin-top:14px">안내문 원문</label>
-    <textarea id="text" placeholder="알림장·가정통신문·공고문 원문을 붙여넣으세요"></textarea>
-    <div class="row">
-      <button class="primary" id="run">정리하기</button>
-      <span class="muted" id="status"></span>
-    </div>
+  <div class="row" style="margin:0 0 12px">
+    <label for="base" style="margin:0">기준일 (D-day 계산)</label>
+    <input type="date" id="base" value="2026-12-01" />
+    <span class="muted">기준일을 고정하면 같은 문서에서 항상 같은 지문이 나옵니다.</span>
   </div>
 
-  <div id="out" class="hide">
+  <!-- ① 단건 정리 ------------------------------------------------------- -->
+  <section id="tab-one">
     <div class="card">
-      <div class="row" style="margin:0 0 8px; justify-content:space-between">
-        <div>
-          <h2 id="title" style="margin:0"></h2>
-          <div class="muted" id="issuer"></div>
-        </div>
-        <span class="fp" id="fp"></span>
-      </div>
-      <p id="summary" style="margin:8px 0 14px;font-size:13.5px;line-height:1.6"></p>
-      <div class="grid" id="kpis"></div>
-    </div>
-
-    <div class="card">
-      <h2>📅 일정</h2>
-      <table><thead><tr><th>D-day</th><th>일시</th><th>일정</th><th>종류</th><th>근거</th></tr></thead>
-      <tbody id="events"></tbody></table>
-    </div>
-
-    <div class="card">
-      <h2>✅ 챙길 것</h2>
-      <ul class="check" id="checklist"></ul>
-    </div>
-
-    <div class="card">
-      <h2>📆 캘린더로 보내기</h2>
       <div class="row" style="margin-top:0">
-        <button class="primary" id="icsBtn">.ics 내려받기</button>
-        <span class="muted">아이폰·안드로이드·구글 캘린더에 바로 담깁니다.</span>
+        <span class="muted">샘플 문서:</span>
+        <button data-sample="1">① 유치원 가정통신문</button>
+        <button data-sample="2">② 공모전 요강</button>
+        <button data-sample="3">③ 지원사업 공고</button>
+        <button data-sample="4">④ 어린이집 알림장</button>
+        <button data-sample="5">⑤ 초등 가정통신문</button>
       </div>
-      <div id="glinks" class="muted" style="margin-top:10px;font-size:12px"></div>
+      <label for="text" style="margin-top:14px">안내문 원문</label>
+      <textarea id="text" placeholder="알림장·가정통신문·공고문 원문을 붙여넣으세요"></textarea>
+      <div class="row">
+        <button class="primary" id="run">정리하기</button>
+        <span class="muted" id="status"></span>
+      </div>
     </div>
 
+    <div id="out" class="hide">
+      <div class="card">
+        <div class="row" style="margin:0 0 8px; justify-content:space-between">
+          <div>
+            <h2 id="title" style="margin:0"></h2>
+            <div class="muted" id="issuer"></div>
+          </div>
+          <span class="fp" id="fp"></span>
+        </div>
+        <p id="summary" style="margin:8px 0 14px;font-size:13.5px;line-height:1.6"></p>
+        <div class="grid" id="kpis"></div>
+        <div id="places" class="muted" style="margin-top:10px;font-size:12.5px"></div>
+      </div>
+
+      <div class="card warn hide" id="urgentCard">
+        <h2 style="color:inherit">⏰ 급한 것 (D-0~D-3)</h2>
+        <ul class="check" id="urgent"></ul>
+      </div>
+
+      <div class="card">
+        <h2>📅 일정</h2>
+        <table><thead><tr><th>D-day</th><th>일시</th><th>일정</th><th>종류</th><th>근거</th></tr></thead>
+        <tbody id="events"></tbody></table>
+      </div>
+
+      <div class="card">
+        <h2>✅ 챙길 것</h2>
+        <ul class="check" id="checklist"></ul>
+      </div>
+
+      <div class="card hide" id="moneyCard">
+        <h2>🏦 입금 계좌</h2>
+        <div id="accounts" class="addr"></div>
+        <div class="muted" style="margin-top:6px">끝 4자리만 표시합니다. 실제 입금은 원문 계좌를 확인하세요.</div>
+      </div>
+
+      <div class="card hide" id="linkCard">
+        <h2>📎 신청 링크</h2>
+        <div id="applyLinks"></div>
+      </div>
+
+      <div class="card">
+        <h2>📆 캘린더로 보내기</h2>
+        <div class="row" style="margin-top:0">
+          <button class="primary" id="icsBtn">.ics 내려받기</button>
+          <span class="muted">아이폰·안드로이드·구글 캘린더에 바로 담깁니다.</span>
+        </div>
+        <div id="glinks" class="muted" style="margin-top:10px;font-size:12px"></div>
+      </div>
+
+      <div class="card">
+        <h2>💬 카톡·문자로 보내기</h2>
+        <pre id="kakao"></pre>
+        <div class="row"><button id="copyBtn">요약 복사</button></div>
+      </div>
+
+      <div class="card warn hide" id="warnCard">
+        <h2 style="color:inherit">⚠️ 확인이 필요한 부분</h2>
+        <ul id="warns" style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.7"></ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ② 안내문 비교 ----------------------------------------------------- -->
+  <section id="tab-diff" class="hide">
     <div class="card">
-      <h2>💬 카톡·문자로 보내기</h2>
-      <pre id="kakao"></pre>
-      <div class="row"><button id="copyBtn">요약 복사</button></div>
+      <div class="row" style="margin-top:0">
+        <span class="muted">샘플:</span>
+        <button id="diffSamplePrev">이전 = 샘플4</button>
+        <button id="diffSampleNew">새 = 샘플4 수정본</button>
+      </div>
+      <div class="split" style="margin-top:12px">
+        <div>
+          <label for="oldText">이전 안내문</label>
+          <textarea id="oldText" placeholder="이전 안내문 원문"></textarea>
+        </div>
+        <div>
+          <label for="newText">새 안내문</label>
+          <textarea id="newText" placeholder="새 안내문 원문"></textarea>
+        </div>
+      </div>
+      <div class="row">
+        <button class="primary" id="runDiff">바뀐 점 비교</button>
+        <span class="muted" id="diffStatus"></span>
+      </div>
     </div>
 
-    <div class="card warn hide" id="warnCard">
-      <h2 style="color:inherit">⚠️ 확인이 필요한 부분</h2>
-      <ul id="warns" style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.7"></ul>
+    <div id="diffOut" class="hide">
+      <div class="card">
+        <h2 id="diffTitle"></h2>
+        <p id="diffSummary" style="margin:8px 0 0;font-size:13.5px;line-height:1.6"></p>
+        <div class="grid" id="diffKpis" style="margin-top:12px"></div>
+      </div>
+      <div class="card">
+        <h2>📅 일정 변화</h2>
+        <table><thead><tr><th>구분</th><th>일정</th><th>내용</th></tr></thead>
+        <tbody id="diffEvents"></tbody></table>
+      </div>
+      <div class="card">
+        <h2>📍 장소·집결지</h2>
+        <div id="diffVenue" style="font-size:13px;line-height:1.8"></div>
+      </div>
+      <div class="card">
+        <h2>⚠️ 유의사항</h2>
+        <div id="diffCautions" style="font-size:13px;line-height:1.8"></div>
+      </div>
+      <div class="card">
+        <h2>💳 납부</h2>
+        <div id="diffPay" style="font-size:13px;line-height:1.8"></div>
+      </div>
+      <div class="card">
+        <h2>🎒 준비물 · 📄 제출서류</h2>
+        <div id="diffItems" style="font-size:13px;line-height:1.8"></div>
+      </div>
+      <div class="card warn hide" id="diffWarnCard">
+        <h2 style="color:inherit">⚠️ 확인이 필요한 부분</h2>
+        <ul id="diffWarns" style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.7"></ul>
+      </div>
     </div>
-  </div>
+  </section>
+
+  <!-- ③ 여러 안내문 통합 ------------------------------------------------- -->
+  <section id="tab-merge" class="hide">
+    <div class="card">
+      <div class="row" style="margin-top:0">
+        <span class="muted">샘플 채우기:</span>
+        <button id="mergeSample345">샘플 1·4·5</button>
+        <span class="muted">2~5건을 넣으면 시간순으로 합칩니다.</span>
+      </div>
+      <div id="mergeInputs"></div>
+      <div class="row">
+        <button id="addNotice">+ 한 건 더</button>
+        <button id="removeNotice">− 한 건 빼기</button>
+        <button class="primary" id="runMerge">통합 정리</button>
+        <span class="muted" id="mergeStatus"></span>
+      </div>
+    </div>
+
+    <div id="mergeOut" class="hide">
+      <div class="card">
+        <h2 id="mergeTitle"></h2>
+        <p id="mergeSummary" style="margin:8px 0 0;font-size:13.5px;line-height:1.6"></p>
+        <div class="grid" id="mergeKpis" style="margin-top:12px"></div>
+      </div>
+      <div class="card warn hide" id="mergeUrgentCard">
+        <h2 style="color:inherit">⏰ 급한 것 (D-0~D-3)</h2>
+        <ul class="check" id="mergeUrgent"></ul>
+      </div>
+      <div class="card">
+        <h2>📅 통합 일정</h2>
+        <table><thead><tr><th>문서</th><th>D-day</th><th>일시</th><th>일정</th></tr></thead>
+        <tbody id="mergeEvents"></tbody></table>
+        <div class="muted" id="mergeEventsNote" style="margin-top:8px"></div>
+      </div>
+      <div class="card">
+        <h2>🎒 문서별 준비물</h2>
+        <div id="mergeSupplies" style="font-size:13px;line-height:1.8"></div>
+      </div>
+      <div class="card hide" id="mergeLinkCard">
+        <h2>📆 캘린더 링크 · 문서별 요약</h2>
+        <div id="mergeLinks" style="font-size:13px;line-height:1.8"></div>
+      </div>
+      <div class="card warn hide" id="mergeWarnCard">
+        <h2 style="color:inherit">⚠️ 확인이 필요한 부분</h2>
+        <ul id="mergeWarns" style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.7"></ul>
+      </div>
+    </div>
+  </section>
 </div>
 
 <script>
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const base = () => $("#base").value || undefined;
 let last = null;
 
-async function loadSample(n){
-  const r = await fetch(`/api/sample?n=${n}`);
-  const d = await r.json();
-  if (d.ok){ $("#text").value = d.text; $("#status").textContent = d.label + " 불러옴"; }
+function showTab(name){
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("on", t.dataset.tab === name));
+  ["one","diff","merge"].forEach(n => $("#tab-" + n).classList.toggle("hide", n !== name));
+}
+document.querySelectorAll(".tab").forEach(t => t.addEventListener("click", () => showTab(t.dataset.tab)));
+
+async function post(path, body){
+  const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
+  return r.json();
 }
 
-$("#base").addEventListener("change", () => { if (last) run(); });
+/* ── 공통 렌더 ─────────────────────────────────────────────── */
+function repeatBadge(e){
+  const text = (e.recurrence && e.recurrence.text) || e.repeat || "";
+  if (!text && !e.rrule) return "";
+  const label = text || String(e.rrule || "").replace("FREQ=", "");
+  const title = e.rrule ? ` title="${esc(e.rrule)}"` : "";
+  return ` <span class="pill rep"${title}>🔁 ${esc(label)}</span>`;
+}
+
+/* ── ① 단건 정리 ───────────────────────────────────────────── */
+async function loadSample(n, revised){
+  const q = revised ? "&revised=1" : "";
+  const d = await (await fetch(`/api/sample?n=${n}${q}`)).json();
+  return d;
+}
 document.querySelectorAll("[data-sample]").forEach(b =>
-  b.addEventListener("click", () => loadSample(b.dataset.sample)));
+  b.addEventListener("click", async () => {
+    const d = await loadSample(b.dataset.sample, false);
+    if (d.ok){ $("#text").value = d.text; $("#status").textContent = d.label + " 불러옴"; }
+  }));
+
+$("#base").addEventListener("change", () => { if (last) run(); });
 
 async function run(){
   const text = $("#text").value.trim();
   if (text.length < 20){ $("#status").textContent = "안내문 원문을 먼저 붙여넣어 주세요."; return; }
   $("#status").textContent = "정리 중…";
-  const r = await fetch("/api/analyze", {
-    method:"POST", headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({text, base_date: $("#base").value})
-  });
-  const d = await r.json();
+  const d = await post("/api/analyze", {text, base_date: base()});
   last = d;
   if (!d.ok){ $("#status").textContent = "오류: " + (d.error?.message || "알 수 없음"); return; }
   render(d);
@@ -170,23 +340,37 @@ function render(d){
   const s = d.stats || {};
   $("#kpis").innerHTML = [
     [s.deadlines, "일정"], [s.hard_deadlines, "마감"], [s.documents, "제출서류"],
-    [s.supplies, "준비물·복장"], [s.payments, "납부"]
+    [s.supplies, "준비물·복장"], [s.payments, "납부"], [(d.checklist || {}).total, "챙길 것"]
   ].map(([v,k]) => `<div class="kpi"><b>${esc(v ?? 0)}</b><span>${k}</span></div>`).join("");
+
+  const places = [];
+  if (d.document.venue) places.push(`행사 장소 <b>${esc(d.document.venue)}</b>`);
+  if (d.document.gathering) places.push(`집결 <b>${esc(d.document.gathering)}</b>`);
+  $("#places").innerHTML = places.join(" · ");
+
+  const urgent = (d.checklist || {}).urgent || [];
+  $("#urgentCard").classList.toggle("hide", urgent.length === 0);
+  $("#urgent").innerHTML = urgent.map(u => `<li>
+      <span class="cat ${esc(u.cat)}">${esc(u.cat)}</span>
+      <span style="flex:1"><b style="font-size:13px">${esc(u.item)}</b>
+        <span class="muted"> — ${esc(String(u.due || "").slice(5).replace("-", "/"))}${u.due_time ? " " + esc(u.due_time) : ""}
+        (${esc(u.d_day || "")})</span></span>
+    </li>`).join("");
 
   $("#events").innerHTML = (d.events || []).map(e => {
     const t = e.start_time ? " " + e.start_time : "";
     const end = e.end !== e.start ? ` ~ ${e.end.slice(5).replace("-","/")}${e.end_time ? " " + e.end_time : ""}` : "";
-    const dd = e.d_day || "";
+    const badges = (e.is_deadline ? ' <span class="pill dead">마감</span>' : "") + repeatBadge(e);
     return `<tr>
-      <td class="dday">${esc(dd)}</td>
+      <td class="dday">${esc(e.d_day || "")}</td>
       <td class="dd">${esc(e.start.slice(5).replace("-","/"))}${esc(t)}${esc(end)}</td>
-      <td><b>${esc(e.label)}</b></td>
+      <td><b>${esc(e.label)}</b>${badges}</td>
       <td class="muted">${esc(e.kind_label)}</td>
       <td class="muted">${esc((e.source?.quote || "").slice(0, 40))}</td>
     </tr>`;
   }).join("") || `<tr><td colspan="5" class="muted">일정을 찾지 못했습니다.</td></tr>`;
 
-  const items = d.checklist?.items || [];
+  const items = (d.checklist || {}).items || [];
   $("#checklist").innerHTML = items.map(it => {
     const due = it.due ? `${it.due.slice(5).replace("-","/")}${it.due_time ? " " + it.due_time : ""}` : "기한 없음";
     return `<li>
@@ -195,14 +379,25 @@ function render(d){
         <b style="font-size:13px">${esc(it.label)}</b>
         <span class="muted"> — ${esc(due)}${it.d_day ? " (" + esc(it.d_day) + ")" : ""}</span>
         ${it.required ? ' <span class="pill">필수</span>' : ""}
+        ${it.account ? `<div class="muted addr">${esc(it.account)}</div>` : ""}
       </span>
     </li>`;
   }).join("") || `<li class="muted">항목을 찾지 못했습니다.</li>`;
 
+  const accounts = d.document.accounts || [];
+  $("#moneyCard").classList.toggle("hide", accounts.length === 0);
+  $("#accounts").innerHTML = accounts.map(a =>
+    `${esc((a.bank || "") + " " + a.masked)} <span class="muted">(${esc(a.note || "")})</span>`).join("<br>");
+
+  const links = d.apply_links || [];
+  $("#linkCard").classList.toggle("hide", links.length === 0);
+  $("#applyLinks").innerHTML = links.map(u =>
+    `<a href="${esc(u)}" target="_blank" rel="noreferrer">${esc(u)}</a>`).join("<br>");
+
   $("#kakao").textContent = d.kakao_text || "";
-  const links = (d.google_links || []).slice(0, 3);
-  $("#glinks").innerHTML = links.length
-    ? "구글 캘린더 바로 담기: " + links.map(l =>
+  const glinks = (d.calendar_links || []).slice(0, 3);
+  $("#glinks").innerHTML = glinks.length
+    ? "구글 캘린더 바로 담기: " + glinks.map(l =>
         `<a href="${esc(l.url)}" target="_blank" rel="noreferrer">${esc(l.label)}</a>`).join(" · ")
     : "";
 
@@ -227,7 +422,166 @@ $("#copyBtn").addEventListener("click", async () => {
   setTimeout(() => $("#copyBtn").textContent = "요약 복사", 1500);
 });
 
-loadSample(1);
+/* ── ② 안내문 비교 ─────────────────────────────────────────── */
+$("#diffSamplePrev").addEventListener("click", async () => {
+  const d = await loadSample(4, false);
+  if (d.ok) $("#oldText").value = d.text;
+});
+$("#diffSampleNew").addEventListener("click", async () => {
+  const d = await loadSample(4, true);
+  if (d.ok) $("#newText").value = d.text;
+});
+
+function listLines(rows, cls){
+  if (!rows || !rows.length) return '<span class="muted">없음</span>';
+  return rows.map(r => `<div class="${cls}">${esc(r)}</div>`).join("");
+}
+
+$("#runDiff").addEventListener("click", async () => {
+  const old_text = $("#oldText").value.trim();
+  const new_text = $("#newText").value.trim();
+  if (old_text.length < 20 || new_text.length < 20){
+    $("#diffStatus").textContent = "이전·새 안내문 원문을 모두 넣어 주세요(각 20자 이상)."; return;
+  }
+  $("#diffStatus").textContent = "비교 중…";
+  const d = await post("/api/diff", {old_text, new_text, base_date: base()});
+  if (!d.ok){ $("#diffStatus").textContent = "오류: " + (d.error?.message || "알 수 없음"); return; }
+  renderDiff(d);
+  $("#diffStatus").textContent = "완료 · 바뀐 점 " + d.change_count + "가지";
+});
+
+function renderDiff(d){
+  $("#diffOut").classList.remove("hide");
+  $("#diffTitle").textContent = `${d.titles.before} → ${d.titles.after}`;
+  $("#diffSummary").textContent = d.summary;
+  $("#diffKpis").innerHTML = [
+    [d.change_count, "바뀐 점"],
+    [d.events.added.length + d.events.removed.length + d.events.changed.length, "일정 변화"],
+    [d.payments.changed.length + d.payments.added.length + d.payments.removed.length, "납부 변화"],
+    [d.cautions.added.length + d.cautions.removed.length + d.cautions.changed.length, "유의사항 변화"],
+  ].map(([v,k]) => `<div class="kpi"><b>${esc(v ?? 0)}</b><span>${k}</span></div>`).join("");
+
+  const rows = [];
+  for (const c of d.events.changed) rows.push(["변경", c.label, c.changes.join(", "), "chg"]);
+  for (const e of d.events.added) rows.push(["추가", e.label, e.when, "add"]);
+  for (const e of d.events.removed) rows.push(["삭제", e.label, e.when, "del"]);
+  $("#diffEvents").innerHTML = rows.map(([k, label, body, cls]) => `<tr>
+      <td class="${cls}">${esc(k)}</td><td><b>${esc(label)}</b></td><td>${esc(body)}</td>
+    </tr>`).join("") || `<tr><td colspan="3" class="muted">일정 변화 없음</td></tr>`;
+
+  const place = [];
+  const v = d.venue || {}, g = d.gathering || {};
+  for (const [name, blk] of [["행사 장소", v], ["집결 장소", g]]){
+    if (blk.changed) place.push(`${name}: <span class="del">${esc(blk.changed.before)}</span> → <b class="add">${esc(blk.changed.after)}</b>`);
+    else if (blk.added) place.push(`${name} 추가: <b class="add">${esc(blk.added)}</b>`);
+    else if (blk.removed) place.push(`${name} 삭제: <span class="del">${esc(blk.removed)}</span>`);
+  }
+  $("#diffVenue").innerHTML = place.join("<br>") || '<span class="muted">장소 변화 없음</span>';
+
+  const caut = [];
+  for (const c of d.cautions.changed) caut.push(`<span class="chg">변경</span> ${esc(c.before)} → <b>${esc(c.after)}</b>`);
+  for (const c of d.cautions.added) caut.push(`<span class="add">추가</span> ${esc(c)}`);
+  for (const c of d.cautions.removed) caut.push(`<span class="del">삭제 ${esc(c)}</span>`);
+  $("#diffCautions").innerHTML = caut.join("<br>") || '<span class="muted">유의사항 변화 없음</span>';
+
+  const pay = [];
+  for (const p of d.payments.changed) pay.push(`<span class="chg">변경</span> ${esc(p.label)} ${esc(p.before)} → <b>${esc(p.after)}</b>${p.method ? " · " + esc(p.method) : ""}`);
+  for (const p of d.payments.added) pay.push(`<span class="add">추가</span> ${esc(p)}`);
+  for (const p of d.payments.removed) pay.push(`<span class="del">삭제 ${esc(p)}</span>`);
+  $("#diffPay").innerHTML = pay.join("<br>") || '<span class="muted">납부 변화 없음</span>';
+
+  const it = [];
+  if (d.supplies.added.length) it.push(`준비물 추가: <span class="add">${esc(d.supplies.added.join(", "))}</span>`);
+  if (d.supplies.removed.length) it.push(`준비물 삭제: <span class="del">${esc(d.supplies.removed.join(", "))}</span>`);
+  if (d.documents.added.length) it.push(`서류 추가: <span class="add">${esc(d.documents.added.join(", "))}</span>`);
+  if (d.documents.removed.length) it.push(`서류 삭제: <span class="del">${esc(d.documents.removed.join(", "))}</span>`);
+  $("#diffItems").innerHTML = it.join("<br>") || '<span class="muted">준비물·서류 변화 없음</span>';
+
+  const w = d.warnings || [];
+  $("#diffWarnCard").classList.toggle("hide", w.length === 0);
+  $("#diffWarns").innerHTML = w.map(x => `<li>${esc(x)}</li>`).join("");
+}
+
+/* ── ③ 여러 안내문 통합 ────────────────────────────────────── */
+const mergeBox = { count: 2 };
+function renderMergeInputs(){
+  const host = $("#mergeInputs");
+  const old = [...host.querySelectorAll("textarea")].map(t => t.value);
+  host.innerHTML = Array.from({length: mergeBox.count}, (_, i) => `
+    <label for="notice${i}" style="margin-top:${i ? 12 : 0}px">안내문 ${i + 1}</label>
+    <textarea id="notice${i}" data-notice="${i}" placeholder="안내문 원문 ${i + 1}">${esc(old[i] || "")}</textarea>
+  `).join("");
+}
+renderMergeInputs();
+$("#addNotice").addEventListener("click", () => { if (mergeBox.count < 5){ mergeBox.count += 1; renderMergeInputs(); } });
+$("#removeNotice").addEventListener("click", () => { if (mergeBox.count > 2){ mergeBox.count -= 1; renderMergeInputs(); } });
+$("#mergeSample345").addEventListener("click", async () => {
+  const picks = [1, 4, 5];
+  mergeBox.count = picks.length;
+  renderMergeInputs();
+  for (let i = 0; i < picks.length; i++){
+    const d = await loadSample(picks[i], false);
+    const t = document.querySelector(`[data-notice="${i}"]`);
+    if (d.ok && t) t.value = d.text;
+  }
+});
+
+$("#runMerge").addEventListener("click", async () => {
+  const notices = [...document.querySelectorAll("[data-notice]")].map(t => t.value.trim()).filter(v => v.length >= 20);
+  if (notices.length < 2){ $("#mergeStatus").textContent = "안내문을 2건 이상 넣어 주세요(각 20자 이상)."; return; }
+  $("#mergeStatus").textContent = "통합 중…";
+  const d = await post("/api/merge", {notices, base_date: base()});
+  if (!d.ok){ $("#mergeStatus").textContent = "오류: " + (d.error?.message || "알 수 없음"); return; }
+  renderMerge(d);
+  $("#mergeStatus").textContent = "완료 · 문서 " + d.notice_count + "건 · 일정 " + d.counts.events + "건";
+});
+
+function renderMerge(d){
+  $("#mergeOut").classList.remove("hide");
+  $("#mergeTitle").textContent = `안내문 ${d.notice_count}건 통합 — ${d.documents.map(x => x.doc + ". " + x.title).join(" / ")}`;
+  $("#mergeSummary").textContent = d.next
+    ? `가장 가까운 일정: ${d.next.d_day} ${d.next.when} · ${d.next.label} (${d.next.doc}번 문서)`
+    : "일정을 찾지 못했습니다.";
+  $("#mergeKpis").innerHTML = [
+    [d.counts.events, "일정"], [d.counts.deadlines, "마감"], [d.counts.urgent, "급한 할 일"],
+    [d.counts.supplies, "준비물"], [d.counts.items, "챙길 항목"],
+  ].map(([v,k]) => `<div class="kpi"><b>${esc(v ?? 0)}</b><span>${k}</span></div>`).join("");
+
+  const urgent = d.urgent || [];
+  $("#mergeUrgentCard").classList.toggle("hide", urgent.length === 0);
+  $("#mergeUrgent").innerHTML = urgent.map(u => `<li>
+      <span class="cat ${esc(u.cat)}">${esc(u.cat)}</span>
+      <span style="flex:1"><b style="font-size:13px">${esc(u.item)}</b>
+        <span class="muted"> — ${esc(u.due || "")} (${esc(u.d_day || "")}) · ${esc(u.doc)}번 문서</span></span>
+    </li>`).join("");
+
+  $("#mergeEvents").innerHTML = (d.events || []).map(e => `<tr>
+      <td class="muted">${esc(e.doc)}</td>
+      <td class="dday">${esc(e.d_day || "")}</td>
+      <td class="dd">${esc(String(e.when || "").replace("2026-", "").replace("2027-", ""))}</td>
+      <td><b>${esc(e.label)}</b>${repeatBadge(e)}</td>
+    </tr>`).join("") || `<tr><td colspan="4" class="muted">일정을 찾지 못했습니다.</td></tr>`;
+  const shown = (d.events || []).length;
+  $("#mergeEventsNote").textContent = shown < d.counts.events
+    ? `가까운 일정 ${shown}건만 표시했습니다(전체 ${d.counts.events}건). 문서별 상세는 ① 단건 정리에서 확인하세요.`
+    : "";
+
+  $("#mergeSupplies").innerHTML = (d.supplies || []).map(s =>
+    `<div>${esc(s.doc)}번 문서: ${esc(s.items)}${s.count ? ` <span class="muted">(${s.count}개)</span>` : ""}</div>`
+  ).join("") || '<span class="muted">준비물 없음</span>';
+
+  const links = d.calendar_links || [];
+  $("#mergeLinkCard").classList.toggle("hide", links.length === 0);
+  $("#mergeLinks").innerHTML = links.map(l =>
+    `<div>${esc(l.doc)}번 문서 · <a href="${esc(l.url)}" target="_blank" rel="noreferrer">${esc(l.label)}</a></div>`
+  ).join("") + (links.length < d.notice_count ? '<div class="muted" style="margin-top:6px">문서가 많으면 캘린더 링크가 일부만 담깁니다 — 문서별로 받으려면 ① 단건 정리에서 내려받으세요.</div>' : "");
+
+  const w = d.warnings || [];
+  $("#mergeWarnCard").classList.toggle("hide", w.length === 0);
+  $("#mergeWarns").innerHTML = w.map(x => `<li>${esc(x)}</li>`).join("");
+}
+
+loadSample(1, false).then(d => { if (d.ok){ $("#text").value = d.text; $("#status").textContent = d.label + " 불러옴"; } });
 </script>
 </body>
 </html>

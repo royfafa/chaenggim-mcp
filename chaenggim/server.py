@@ -9,8 +9,10 @@
 - GET  /mcp          : 서버→클라이언트 스트림 미지원 → 405 (MCP 규격 허용)
 - DELETE /mcp        : 세션 미사용 → 405
 - GET  /health       : 상태 확인(도구 목록 포함)
-- POST /api/analyze  : {text, base_date} → 도구 4종 묶음 실행(시연 화면용)
-- GET  /             : 로컬 시연 화면
+- POST /api/analyze  : {text, base_date} → 도구 묶음 실행(시연 화면·단건 정리)
+- POST /api/diff     : {old_text, new_text, base_date} → diff_notices 결과(안내문 비교)
+- POST /api/merge    : {notices:[…], base_date} → merge_notices 결과(여러 안내문 통합)
+- GET  /             : 로컬 시연 화면(3개 탭)
 
 원칙: 무상태(stateless). 입력 원문을 저장하지 않고 로그에도 남기지 않는다.
 """
@@ -38,7 +40,9 @@ INSTRUCTIONS = (
     "한국어 안내문·공고문 원문에서 일정·마감(D-day)·준비물·제출서류·납부·장소를 추출해 "
     "구조화 JSON과 캘린더(.ics·구글 캘린더 링크)로 반환하는 도구 모음입니다. "
     "유치원·어린이집 알림장, 초등학교 가정통신문, 공모전 요강, 지원사업 공고, 아파트 관리공고를 "
-    "지원하며, 안내문 2~5건을 시간순으로 합치는 통합 도구(merge_notices)도 포함합니다."
+    "지원하며, 안내문 2~5건을 시간순으로 합치는 통합 도구(merge_notices)도 포함합니다. "
+    "'매주 화·목 수업', '매월 15일 납부'처럼 주기가 적힌 줄은 반복 일정으로 해석해 "
+    "rrule(예: FREQ=WEEKLY;BYDAY=TU,TH)과 캘린더 RRULE 줄로 돌려줍니다."
 )
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -161,8 +165,50 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, frame, "text/event-stream; charset=utf-8", {"Cache-Control": "no-cache"})
         return self._send(200, body, "application/json; charset=utf-8")
 
+    def _read_chunked(self) -> tuple[bytes | None, str]:
+        """Transfer-Encoding: chunked 본문을 읽는다(1MB 상한 유지).
+
+        상한을 넘으면 남은 본문을 읽지 않고 연결을 끊어 too_large로 돌려준다.
+        """
+        total, chunks = 0, []
+        while True:
+            line = self.rfile.readline(1024)
+            if not line:
+                return None, "bad"
+            try:
+                size = int(line.split(b";", 1)[0].strip() or b"0", 16)
+            except ValueError:
+                return None, "bad"
+            if size < 0:
+                return None, "bad"
+            if size == 0:
+                # 마지막 청크 뒤 트레일러는 빈 줄까지 비운다.
+                while True:
+                    trailer = self.rfile.readline(1024)
+                    if trailer in (b"\r\n", b"\n", b""):
+                        break
+                break
+            total += size
+            if total > MAX_BODY_BYTES:
+                self.close_connection = True
+                return None, "too_large"
+            chunk = self.rfile.read(size)
+            if not chunk:
+                return None, "bad"
+            chunks.append(chunk)
+            self.rfile.read(2)  # 청크 끝 CRLF
+        raw = b"".join(chunks)
+        if not raw:
+            return None, "empty"
+        try:
+            return json.loads(raw.decode("utf-8")), "ok"
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None, "bad"
+
     def _read_json(self) -> tuple[object, str]:
         """(payload, 상태) — 상태는 ok·empty·bad·too_large."""
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            return self._read_chunked()
         raw_len = self.headers.get("Content-Length")
         try:
             length = int(raw_len or 0)
@@ -215,11 +261,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/sample":
             qs = parse_qs(urlparse(self.path).query)
             n = (qs.get("n") or ["1"])[0]
+            revised = (qs.get("revised") or ["0"])[0] not in ("0", "", "false")
             try:
-                body, label = agent.load_sample(n)
+                body, label = agent.load_sample(n, revised=revised)
             except FileNotFoundError:
                 return self._json(404, {"ok": False, "error": {"code": "not_found"}})
-            return self._json(200, {"ok": True, "id": n, "label": label, "text": body})
+            return self._json(200, {"ok": True, "id": n, "label": label, "revised": revised, "text": body})
         if path in ("/", "/index.html"):
             fp = os.path.join(STATIC_DIR, "index.html")
             if os.path.exists(fp):
@@ -274,6 +321,21 @@ class Handler(BaseHTTPRequestHandler):
                 out = agent.respond(text, base_date)
                 return self._json(200, {"ok": True, "reply": out["reply"], "result": out["result"]})
             result = tools.run_all({"text": text, "base_date": base_date})
+            return self._json(200, result)
+
+        if path == "/api/diff":
+            result = tools.call_tool("diff_notices", {
+                "old_text": payload.get("old_text") or "",
+                "new_text": payload.get("new_text") or "",
+                "base_date": payload.get("base_date") or None,
+            })
+            return self._json(200, result)
+
+        if path == "/api/merge":
+            result = tools.call_tool("merge_notices", {
+                "notices": payload.get("notices") or [],
+                "base_date": payload.get("base_date") or None,
+            })
             return self._json(200, result)
 
         return self._json(404, {"ok": False, "error": {"code": "not_found", "path": path}})

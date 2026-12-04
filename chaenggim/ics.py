@@ -107,6 +107,10 @@ def build(document: dict, fingerprint: str, base_date: str, calendar_name: str =
             end_time = ev["end_time"] or _plus_hour(ev["start_time"])
             lines.append(f"DTEND;TZID={TZID}:" + _dt_local(ev["end"], end_time))
         lines.append("SUMMARY:" + _esc(summary))
+        if ev.get("rrule"):
+            # 반복 일정: DTSTART(첫 발생일) + RRULE(FREQ=WEEKLY;BYDAY=TU,TH 등)
+            # RRULE 값은 쉼표·세미콜론이 구분자이므로 이스케이프하지 않는다.
+            lines.append("RRULE:" + ev["rrule"])
         if compact:
             lines.append("END:VEVENT")
         else:
@@ -117,6 +121,8 @@ def build(document: dict, fingerprint: str, base_date: str, calendar_name: str =
             )
             if _span_end(ev) != ev["start"]:
                 desc += f"\n기간: {ev['start']} ~ {_span_end(ev)}"
+            if ev.get("recurrence"):
+                desc += f"\n반복: {ev['recurrence']['text']} ({ev['rrule']})"
             lines.append("DESCRIPTION:" + _esc(desc))
             lines.append("CATEGORIES:" + _esc("챙김," + ev["kind_label"]))
             lines.append("STATUS:CONFIRMED")
@@ -194,7 +200,8 @@ def kakao_text(document: dict, base_date: str, ics_note: str | None = None) -> s
         else:
             t = f" {ev['start_time']}" if ev["start_time"] else ""
         mark = "⏰" if ev["is_deadline"] else ("☔" if ev.get("reserve") else "•")
-        lines.append(f"{mark} {dd['label']} {md}{t} · {ev['label']}")
+        repeat = f" ({ev['recurrence']['text']})" if ev.get("recurrence") else ""
+        lines.append(f"{mark} {dd['label']} {md}{t} · {ev['label']}{repeat}")
     supplies = [i["label"] for i in items if i["category"] in ("준비물", "복장")]
     docs = [i["label"] for i in items if i["category"] == "서류"]
     if docs:

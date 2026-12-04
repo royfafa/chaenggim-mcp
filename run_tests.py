@@ -774,8 +774,277 @@ def v15_checks() -> list[tuple[str, bool]]:
                    [t["name"] for t in tools.TOOLS] == [
                        "analyze_notice", "parse_notice", "extract_deadlines", "build_checklist",
                        "export_ics_calendar", "diff_notices", "merge_notices"]))
-    checks.append(("버전: __version__ = 1.5.0", __version__ == "1.5.0"))
     return checks
+
+
+# --- v1.6 검증용 문서 ----------------------------------------------------
+# 4마디 계좌(302-1234-5678-91) — 끝 4자리만 남겨야 한다.
+MASK4_TEXT = """[안내] ○○재단 어린이 그림 공모전
+
+접수 기간: 2026. 12. 5.(토) ~ 2026. 12. 20.(일) 18:00
+참가비: 10,000원 (○○은행 302-1234-5678-91 예금주 ○○재단)
+납부 문의: 031-123-4567
+제출서류: 참가 신청서 1부
+"""
+
+# 일정 6건 — analyze_notice가 4건만 담고 잘림을 경고해야 한다.
+SIX_EVENTS_TEXT = """[안내] ○○초등학교 12월 학사 일정
+
+현장학습: 2026. 12. 8.(화) 09:00
+학교운영위원회: 2026. 12. 9.(수) 15:00
+제출 기한: 2026. 12. 10.(목) 17:00
+스쿨뱅킹 출금: 2026. 12. 11.(금) 10:00
+결과 발표: 2026. 12. 15.(화) 18:00
+겨울 축제: 2026. 12. 20.(일) 10:00
+제출서류: 참가 동의서 1부
+"""
+
+# 유의사항 5건(체크리스트는 4건) — 묶음 줄이 '확인 4개: A, B 외 2개'로 줄어야 한다.
+LONG_CAUTION_TEXT = """[공모전] ○○시 청년 아이디어 공모전 요강
+
+접수 기간: 2026. 12. 5.(토) ~ 2026. 12. 20.(일) 18:00
+제출서류: 신청서 1부, 기획서 1부
+유의사항
+- 제출서류가 미비하면 접수가 취소될 수 있으니 빠짐없이 준비해 주시기 바랍니다
+- 응모작이 다른 공모전 수상작이면 심사에서 제외됩니다
+- 허위로 작성된 신청서는 발견 즉시 실격 처리됩니다
+- 마감 이후 도착한 작품은 접수가 불가합니다
+- 저작권 침해가 확인되면 수상이 취소됩니다
+"""
+
+# 준비물 줄이 45자를 넘는 두 문서 — merge_notices가 항목 단위로 자르고 '외 N개'를 붙여야 한다.
+SUPPLY_A = """[안내] ○○유치원 봄 현장학습
+
+현장학습: 2026. 12. 10.(목) 09:00
+준비물: 도시락통과 물통, 여벌옷 한 벌, 낟잠이불, 개인 우비, 실내화, 손수건, 모자, 선크림
+제출서류: 참가 동의서 1부
+"""
+
+SUPPLY_B = """[안내] ○○초등학교 운동회
+
+운동회: 2026. 12. 12.(토) 10:00
+준비물: 체육복과 운동화, 응원 도구, 돗자리, 물병, 간식, 수건, 모자, 자외선 차단제
+제출서류: 참가 신청서 1부
+"""
+
+# 반복 일정 — 매주(요일)·매월(일자) 표기만 RRULE로 해석한다.
+RECURRENCE_TEXT = """[안내] ○○유치원 12월 방과후 안내
+
+현장학습: 2026. 12. 10.(목) 09:00
+매주 화·목 방과후 수업
+매주 금요일 도서관 책 반납
+매월 15일 스쿨뱅킹 출금
+제출서류: 참가 동의서 1부
+"""
+
+# 격주 표기
+RECUR_BIWEEK_TEXT = """[안내] ○○초등학교 상담 안내
+
+격주 금요일 학부모 상담
+제출서류: 상담 신청서 1부
+"""
+
+
+def v16_checks() -> list[tuple[str, bool]]:
+    """v1.6 — 백엔드 보완 5건 + 반복 일정(RRULE) + 웹_API 동기화 + 보안 문구."""
+    checks: list[tuple[str, bool]] = []
+    s1_text = read(SAMPLES[0][1])
+    s4_text = read(SAMPLES[3][1])
+
+    # 1) 4마디 계좌 마스킹
+    acc = extract.analyze(MASK4_TEXT, BASE)["document"]["accounts"]
+    checks.append(("v1.6-1: 4마디 계좌(302-1234-5678-91)도 계좌로 인식", len(acc) == 1))
+    checks.append(("v1.6-1: 4마디 계좌는 끝 4자리만 노출(***-****-**78-91)",
+                   bool(acc) and acc[0]["masked"] == "***-****-**78-91"))
+    quoted = util.quote("입금: ○○은행 302-1234-5678-91 예금주 ○○재단")
+    checks.append(("v1.6-1: 근거 인용에서도 4마디 계좌 원문 미노출",
+                   "302-1234-5678-91" not in quoted and "***-****-**78-91" in quoted))
+    demo4 = tools.run_all({"text": MASK4_TEXT, "base_date": BASE})
+    checks.append(("v1.6-1: /api/analyze 응답에도 4마디 계좌 원문 0건",
+                   "302-1234-5678-91" not in json.dumps(demo4, ensure_ascii=False)))
+    ics4 = tools.call_tool("export_ics_calendar", {"text": MASK4_TEXT, "base_date": BASE, "ics": "full"})
+    checks.append(("v1.6-1: ics:full 인용에도 4마디 계좌 원문 0건",
+                   "302-1234-5678-91" not in ics4.get("ics", "")))
+
+    # 2) analyze_notice 일정 잘림 경고
+    an6 = tools.call_tool("analyze_notice", {"text": SIX_EVENTS_TEXT, "base_date": BASE})
+    warn6 = " ".join(an6.get("warnings") or [])
+    checks.append(("v1.6-2: 일정 4건 초과 시 '일정 4건만 표시(전체 6건)' 경고",
+                   "일정 4건만 표시(전체 6건)" in warn6))
+    checks.append(("v1.6-2: 경고와 함께 일정 4건·전체 개수 6건 유지",
+                   len(an6["events"]) == 4 and an6["counts"]["events"] == 6))
+    an_s4 = tools.call_tool("analyze_notice", {"text": s4_text, "base_date": BASE})
+    checks.append(("v1.6-2: 샘플4(일정 5건)에도 잘림 경고",
+                   "일정 4건만 표시(전체 5건)" in " ".join(an_s4.get("warnings") or [])))
+    an_s1 = tools.call_tool("analyze_notice", {"text": s1_text, "base_date": BASE})
+    checks.append(("v1.6-2: 일정 4건 이하 문서에는 잘림 경고 없음",
+                   not any("만 표시(전체" in w for w in an_s1.get("warnings") or [])))
+
+    # 2) 유의사항 묶음 '외 N개'
+    cc = tools.call_tool("analyze_notice", {"text": LONG_CAUTION_TEXT, "base_date": BASE})
+    row = next((r for r in cc.get("todo") or [] if r["cat"] == "확인"), None)
+    checks.append(("v1.6-2: 유의사항 묶음이 길면 '확인 4개: A, B 외 2개'로 남은 개수 표시",
+                   bool(row) and re.fullmatch(r"확인 4개: .+ 외 \d+개", row["item"]) is not None))
+    cautions = extract.analyze(LONG_CAUTION_TEXT, BASE)["cautions"]
+    kept = []
+    if row and " 외 " in row["item"]:
+        kept = [x.strip() for x in row["item"].split(": ", 1)[1].rsplit(" 외 ", 1)[0].split(",")]
+    checks.append(("v1.6-2: 묶음에 남은 유의사항은 원문 문장 그대로(중간 잘림 없음)",
+                   bool(kept) and all(k in cautions for k in kept)))
+
+    # 3) merge_notices 준비물 항목 단위 자르기
+    mg = tools.call_tool("merge_notices", {"notices": [SUPPLY_A, SUPPLY_B], "base_date": BASE})
+    long_sup = max(mg["supplies"], key=lambda s: s["count"])
+    names = [x.strip() for x in long_sup["items"].rsplit(" 외 ", 1)[0].split(",")]
+    checks.append(("v1.6-3: merge 준비물이 글자 중간이 아닌 항목 단위로 잘림('외 N개')",
+                   " 외 " in long_sup["items"] and "…" not in long_sup["items"]))
+    checks.append(("v1.6-3: 잘린 묶음의 남은 항목은 원문 이름 그대로",
+                   bool(names) and all(n in (SUPPLY_A + SUPPLY_B) for n in names)))
+    checks.append(("v1.6-3: 준비물 전체 개수는 count로 유지",
+                   long_sup["count"] >= len(names) and long_sup["count"] == 8))
+
+    # 4) RRULE
+    ex = tools.call_tool("extract_deadlines", {"text": RECURRENCE_TEXT, "base_date": BASE})
+    by = {e["label"]: e for e in ex["events"]}
+    cls = by.get("방과후 수업")
+    lib = by.get("도서관 책 반납")
+    pay = by.get("스쿨뱅킹 출금")
+    checks.append(("v1.6-4: '매주 화·목' → FREQ=WEEKLY;BYDAY=TU,TH (첫 발생 12/01 화)",
+                   bool(cls) and cls.get("rrule") == "FREQ=WEEKLY;BYDAY=TU,TH" and cls["when"].startswith("2026-12-01")))
+    checks.append(("v1.6-4: '매주 금요일' → FREQ=WEEKLY;BYDAY=FR (첫 발생 12/04 금)",
+                   bool(lib) and lib.get("rrule") == "FREQ=WEEKLY;BYDAY=FR" and lib["when"].startswith("2026-12-04")))
+    checks.append(("v1.6-4: '매월 15일' → FREQ=MONTHLY;BYMONTHDAY=15 (12/15)",
+                   bool(pay) and pay.get("rrule") == "FREQ=MONTHLY;BYMONTHDAY=15" and pay["when"].startswith("2026-12-15")))
+    checks.append(("v1.6-4: 반복 일정 사람용 표기(repeat) 함께 반환",
+                   bool(cls) and cls.get("repeat") == "매주 화·목" and pay.get("repeat") == "매월 15일"))
+    checks.append(("v1.6-4: 날짜가 적힌 일정에는 RRULE을 붙이지 않음",
+                   "rrule" not in (by.get("현장학습") or {})))
+    bi = tools.call_tool("extract_deadlines", {"text": RECUR_BIWEEK_TEXT, "base_date": BASE})
+    bi_ev = next((e for e in bi["events"] if "상담" in e["label"]), None)
+    checks.append(("v1.6-4: '격주 금요일' → FREQ=WEEKLY;INTERVAL=2;BYDAY=FR",
+                   bool(bi_ev) and bi_ev.get("rrule") == "FREQ=WEEKLY;INTERVAL=2;BYDAY=FR"))
+
+    ics = tools.call_tool("export_ics_calendar", {"text": RECURRENCE_TEXT, "base_date": BASE, "ics": "compact"})
+    raw_ics = ics.get("ics", "")
+    rrule_lines = [l for l in raw_ics.split("\r\n") if l.startswith("RRULE:")]
+    checks.append(("v1.6-4: ICS에 RRULE 3줄(세미콜론·쉼표 그대로)",
+                   rrule_lines == ["RRULE:FREQ=WEEKLY;BYDAY=TU,TH", "RRULE:FREQ=WEEKLY;BYDAY=FR",
+                                   "RRULE:FREQ=MONTHLY;BYMONTHDAY=15"]))
+    checks.append(("v1.6-4: 카톡 요약에도 반복 주기 표기",
+                   "(매주 화·목)" in ics.get("kakao_text", "") and "(매월 15일)" in ics.get("kakao_text", "")))
+    full_rec = tools.run_all({"text": RECURRENCE_TEXT, "base_date": BASE})
+    from chaenggim import render as render_mod  # 지역 import(테스트 전용)
+    md = render_mod.reply_markdown(full_rec)
+    checks.append(("v1.6-4: 마크다운 답변에도 반복 주기 표기", "매주 화·목" in md))
+    an_rec = tools.call_tool("analyze_notice", {"text": RECURRENCE_TEXT, "base_date": BASE})
+    rec_rows = {e["label"]: e for e in an_rec["events"]}
+    checks.append(("v1.6-4: analyze_notice 일정에 rrule·repeat 포함",
+                   (rec_rows.get("방과후 수업") or {}).get("rrule") == "FREQ=WEEKLY;BYDAY=TU,TH"
+                   and (rec_rows.get("방과후 수업") or {}).get("repeat") == "매주 화·목"))
+    reused = tools.call_tool("extract_deadlines", {
+        "analysis": tools.call_tool("parse_notice", {"text": RECURRENCE_TEXT, "base_date": BASE}),
+        "base_date": BASE})
+    re_row = next((e for e in reused["events"] if e["label"] == "방과후 수업"), None)
+    checks.append(("v1.6-4: analysis로 이어받아도 rrule 유지", bool(re_row) and re_row.get("rrule") == "FREQ=WEEKLY;BYDAY=TU,TH"))
+    fp_hits = [sid for sid, fname, _l in SAMPLES
+               for e in tools.run_all({"text": read(fname), "base_date": BASE})["events"] if e.get("rrule")]
+    checks.append(("v1.6-4: 샘플 s1~s5 오탑 0건(반복 표기 없는 문서)", not fp_hits))
+
+    # 5) /api/diff · /api/merge · chunked 요청
+    api = api_v16_smoke()
+    checks.append(("v1.6-5: POST /api/diff → ok·바뀐 점 8가지",
+                   api["diff_ok"] and api["diff_count"] == 8))
+    checks.append(("v1.6-5: POST /api/merge → ok·문서 2건 통합",
+                   api["merge_ok"] and api["merge_docs"] == 2))
+    checks.append(("v1.6-5: Transfer-Encoding: chunked 요청 본문도 처리(도구 7종)",
+                   api["chunk_status"] == 200 and api["chunk_tools"] == EXPECTED_TOOLS))
+    checks.append(("v1.6-5: 정적 화면에 3개 탭·urgent·gathering·apply_links·accounts·rrule 표시",
+                   api["ui_ok"]))
+
+    # 6) 개인정보·보안 문구·버전
+    needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
+    haystack = ""
+    for root, _dirs, files in os.walk(os.path.join(HERE, "chaenggim")):
+        for name in files:
+            if name.endswith((".py", ".html")):
+                with open(os.path.join(root, name), encoding="utf-8") as f:
+                    haystack += f.read()
+    for sid, fname, _l in SAMPLES:
+        haystack += read(fname)
+    checks.append(("v1.6-6: 코드·샘플·화면에 개인정보 0건", not any(n in haystack for n in needles)))
+
+    banned = ("하세요", "하십시오", "하시오", "부르세요", "먼저", "이어서",
+              "호출하", "사용하", "권장", "선행", "순서", "우선")
+    texts = [srv.INSTRUCTIONS]
+    for tool in tools.TOOLS:
+        texts += [tool["name"], tool["title"], tool["description"]] + _schema_texts(tool["inputSchema"])
+    checks.append(("v1.6-6: 도구 설명·스키마·INSTRUCTIONS에 명령형·호출 순서 표현 0건",
+                   not any(b in t for t in texts for b in banned)))
+    checks.append(("v1.6-6: __version__ = 1.6.0", __version__ == "1.6.0"))
+    return checks
+
+
+def api_v16_smoke() -> dict:
+    """웹 시연용 API(/api/diff·/api/merge)와 chunked 본문 처리."""
+    import socket
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    out = {"diff_ok": False, "diff_count": 0, "merge_ok": False, "merge_docs": 0,
+           "chunk_status": 0, "chunk_tools": 0, "ui_ok": False}
+    s4_text = read(SAMPLES[3][1])
+    revised = s4_text
+    for before, after in agent.REVISED_EDITS:
+        revised = revised.replace(before, after)
+    try:
+        def _post(path, body):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+
+        diff = _post("/api/diff", {"old_text": s4_text, "new_text": revised, "base_date": BASE})
+        out["diff_ok"] = bool(diff.get("ok"))
+        out["diff_count"] = diff.get("change_count", 0)
+        merge = _post("/api/merge", {"notices": [s4_text, read(SAMPLES[4][1])], "base_date": BASE})
+        out["merge_ok"] = bool(merge.get("ok"))
+        out["merge_docs"] = merge.get("notice_count", 0)
+
+        body = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).encode("utf-8")
+        halves = [body[:len(body) // 2], body[len(body) // 2:]]
+        chunked = b"".join(f"{len(c):X}\r\n".encode() + c + b"\r\n" for c in halves) + b"0\r\n\r\n"
+        sock = socket.create_connection(("127.0.0.1", port), timeout=15)
+        sock.sendall(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+            b"Accept: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + chunked
+        )
+        data = b""
+        while True:
+            part = sock.recv(65536)
+            if not part:
+                break
+            data += part
+        sock.close()
+        head, _, rest = data.partition(b"\r\n\r\n")
+        out["chunk_status"] = int(head.split(b" ")[1]) if head.startswith(b"HTTP/") else 0
+        try:
+            out["chunk_tools"] = len(json.loads(rest.decode("utf-8")).get("result", {}).get("tools", []))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            out["chunk_tools"] = 0
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as r:
+            html = r.read().decode("utf-8")
+        out["ui_ok"] = all(k in html for k in (
+            "단건 정리", "안내문 비교", "여러 안내문 통합", "urgent", "gathering",
+            "apply_links", "accounts", "rrule", "/api/diff", "/api/merge"))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    return out
 
 
 def defense_smoke() -> dict:
@@ -1089,6 +1358,10 @@ def main() -> int:
     v15_passed = sum(1 for _, ok in v15 if ok)
     all_ok &= v15_passed == len(v15)
 
+    v16 = v16_checks()
+    v16_passed = sum(1 for _, ok in v16 if ok)
+    all_ok &= v16_passed == len(v16)
+
     lines = lines[:6] + [
         "",
         "## 요약",
@@ -1117,6 +1390,12 @@ def main() -> int:
         "| 검증 항목 | 결과 |",
         "| --- | --- |",
     ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v15] + [
+        "",
+        f"## v1.6 백엔드 보완 5건 · 반복 일정(RRULE) · 웹UI/API · 보안 문구 검증 ({v16_passed}/{len(v16)})",
+        "",
+        "| 검증 항목 | 결과 |",
+        "| --- | --- |",
+    ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v16] + [
         "",
         "## 도구 응답 길이(에이전트에게 돌아가는 JSON, 글자 수)",
         "",

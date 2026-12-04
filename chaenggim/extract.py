@@ -121,6 +121,86 @@ LEAD_PARTICLE_RE = re.compile(r"^\s*(?:까지는|부터는|까지|부터|에는|
 WEEKDAY_WORD_RE = re.compile(r"^\s*\(?[월화수목금토일]\)?\s*요일?")
 LEAD_TIME_RE = re.compile(r"^\s*\d{1,2}\s*:\s*\d{2}(?:\s*[~∼\-–—]\s*\d{1,2}\s*:\s*\d{2})?")
 
+# --- 반복 일정(RRULE) -------------------------------------------------------
+# 명확한 표기만 잡는다: '매주 화·목', '매주 금요일', '격주 금요일', '매월 15일'.
+# '매주 중 한 번'·'매달 초'처럼 요일·일자가 분명하지 않은 서술은 반복으로 보지 않는다.
+WD_CODES = {"월": "MO", "화": "TU", "수": "WE", "목": "TH", "금": "FR", "토": "SA", "일": "SU"}
+WD_INDEX = {c: i for i, c in enumerate("월화수목금토일")}
+REC_WEEKLY_RE = re.compile(
+    r"(?P<every>매주|격주)\s*"
+    r"(?P<days>[월화수목금토일](?:\s*[·,、/]\s*[월화수목금토일])*)"
+    r"\s*(?:요일)?"
+    r"(?=\s|$|[,.)])"
+)
+REC_MONTHLY_RE = re.compile(r"(?:매월|매달)\s*(?P<dom>\d{1,2})\s*일(?=\s|$|[,.)])")
+LEAD_KOREAN_TIME_RE = re.compile(r"^\s*(?:오전|오후)?\s*\d{1,2}\s*시(?:\s*\d{1,2}\s*분)?")
+
+
+def find_recurrence(line: str) -> dict | None:
+    """한 줄의 반복 표기를 RRULE로 바꾼다(매주·격주+요일, 매월+일자만).
+
+    반환: {"freq", "interval", "days"(한글 요일 목록), "by_month_day",
+          "rrule", "text"(화면 표기), "match"(줄 안 위치)}
+    """
+    m = REC_MONTHLY_RE.search(line)
+    if m:
+        day = int(m.group("dom"))
+        if 1 <= day <= 31:
+            return {
+                "freq": "MONTHLY",
+                "interval": 1,
+                "days": [],
+                "by_month_day": day,
+                "rrule": f"FREQ=MONTHLY;BYMONTHDAY={day}",
+                "text": f"매월 {day}일",
+                "match": (m.start(), m.end()),
+            }
+    m = REC_WEEKLY_RE.search(line)
+    if not m:
+        return None
+    days, seen = [], set()
+    for d in re.findall(r"[월화수목금토일]", m.group("days")):
+        if d not in seen:
+            seen.add(d)
+            days.append(d)
+    if not days:
+        return None
+    interval = 2 if m.group("every") == "격주" else 1
+    byday = ",".join(WD_CODES[d] for d in days)
+    rrule = f"FREQ=WEEKLY;" + ("INTERVAL=2;" if interval == 2 else "") + f"BYDAY={byday}"
+    day_word = "·".join(days) + ("요일" if len(days) == 1 else "")
+    return {
+        "freq": "WEEKLY",
+        "interval": interval,
+        "days": days,
+        "by_month_day": None,
+        "rrule": rrule,
+        "text": ("격주 " if interval == 2 else "매주 ") + day_word,
+        "match": (m.start(), m.end()),
+    }
+
+
+def first_occurrence(rec: dict, base: dt.date) -> dt.date:
+    """반복 규칙의 기준일 이후 첫 발생일(기준일 포함)."""
+    if rec["freq"] == "MONTHLY":
+        y, m = base.year, base.month
+        for _ in range(24):
+            try:
+                cand = dt.date(y, m, rec["by_month_day"])
+            except ValueError:
+                cand = None
+            if cand is not None and cand >= base:
+                return cand
+            m, y = (1, y + 1) if m == 12 else (m + 1, y)
+        return base
+    wanted = [WD_INDEX[d] for d in rec["days"]]
+    for add in range(8):
+        cand = base + dt.timedelta(days=add)
+        if cand.weekday() in wanted:
+            return cand
+    return base
+
+
 SHORT_UNIT_RE = re.compile(
     r"(?<![가-힣A-Za-z0-9])([가-힣A-Za-z0-9○·]{2,10}(?:초|중|고))"
     r"(?=\s|$|[,.)\]]|에서는|에서|담임|교사)"
@@ -436,6 +516,45 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
             )
             j += 2 if b else 1
 
+    # 반복 일정: 날짜가 따로 적혀 있지 않고 '매주 화·목'·'매월 15일'처럼 주기만 적힌 줄.
+    # (날짜가 함께 적힌 줄은 그 날짜를 그대로 쓰고, 반복은 붙이지 않는다.)
+    for i, raw in enumerate(lines):
+        rec = find_recurrence(raw)
+        if not rec:
+            continue
+        if D.find_tokens(raw, i + 1, base):
+            continue
+        rest = raw[rec["match"][1]:]
+        ts = D.times_in(rest)
+        start_t = ts[0] if ts else None
+        end_t = ts[1] if len(ts) >= 2 else None
+        label = util.clean_label(LEAD_KOREAN_TIME_RE.sub("", LEAD_TIME_RE.sub("", rest)), 40)
+        if not util.has_korean(label, 2):
+            heading_cand = util.clean_label(heading_by_line.get(i, ""), 30)
+            label = heading_cand if len(heading_cand) >= 2 else "반복 일정"
+        start_date = first_occurrence(rec, base).isoformat()
+        kind = _kind_of(label)
+        events.append(
+            {
+                "label": label,
+                "kind": kind,
+                "kind_label": KIND_LABEL.get(kind, "일정"),
+                "start": start_date,
+                "end": start_date,
+                "start_time": D.hhmm(start_t),
+                "end_time": D.hhmm(end_t),
+                "all_day": start_t is None,
+                "weekday": D.weekday_of(dt.date.fromisoformat(start_date)),
+                "stated_weekday": None,
+                "reserve": False,
+                "is_deadline": kind in ("application", "change", "submission", "payment"),
+                "recurrence": {k: rec[k] for k in ("freq", "interval", "days", "by_month_day", "text")},
+                "rrule": rec["rrule"],
+                "source": {"line": i + 1, "quote": util.quote(raw)},
+                "assumptions": [],
+            }
+        )
+
     # 중복 제거(같은 라벨·같은 시작) 후 고정 정렬
     seen = set()
     unique = []
@@ -473,9 +592,14 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
     reserves = sum(1 for ev in unique if ev["reserve"])
     if reserves:
         warnings.append(f"우천 등으로 순연되는 날짜 {reserves}건은 일정이 아니라 '예비일'로 구분했습니다")
-    no_time = sum(1 for ev in unique if ev["all_day"])
+    no_time = sum(1 for ev in unique if ev["all_day"] and not ev.get("rrule"))
     if no_time:
         warnings.append(f"시간 표기가 없는 일정 {no_time}건은 종일 일정으로 처리했습니다")
+    recurring = sum(1 for ev in unique if ev.get("rrule"))
+    if recurring:
+        warnings.append(
+            f"반복 일정 {recurring}건은 첫 발생일 1건으로 표시하고 캘린더에 반복 규칙(RRULE)을 넣었습니다"
+        )
     past_rel = D.past_relative_note(
         base,
         [
