@@ -1,5 +1,5 @@
-"""MCP 도구 6종: analyze_notice · parse_notice · extract_deadlines · build_checklist ·
-export_ics_calendar · diff_notices.
+"""MCP 도구 7종: analyze_notice · parse_notice · extract_deadlines · build_checklist ·
+export_ics_calendar · diff_notices · merge_notices.
 
 모든 도구는 순수 함수다(입력만으로 결과가 결정된다). 오류는 예외 대신
 {"ok": false, "error": {...}} 로 돌려주어, 운영 엔드포인트가 절대 죽지 않게 한다.
@@ -69,24 +69,46 @@ def _finish(tool: str, body: dict, base_date: str, base_source: str, a: dict | N
     return result
 
 
+def _declared_item_count(raw: dict) -> int | None:
+    """앞 도구 응답이 직접 밝힌 항목 수(stats.items 또는 counts.items)."""
+    for key in ("stats", "counts"):
+        block = raw.get(key)
+        if isinstance(block, dict):
+            n = block.get("items")
+            if isinstance(n, int):
+                return n
+    return None
+
+
 def _run_analysis(args: dict) -> tuple[dict, str, str]:
     """입력에서 해석 결과를 만든다.
 
     text를 주면 문서를 해석하고, analysis를 주면 앞 도구의 결과를 재사용한다.
-    parse_notice처럼 가벼운(일정·항목이 빠진) 응답을 넘겨도 ValueError 없이
-    있는 필드만으로 재구성해 이어서 처리한다.
+    parse_notice처럼 가벼운(일정·항목이 빠진) 응답을 넘기면 있는 필드만으로
+    재구성하되, 응답이 밝힌 항목 수보다 실제 항목이 적으면 누락을 경고한다.
     """
     base_date, base_source = _base(args)
     raw_analysis = _as_mapping(args.get("analysis"))
     if raw_analysis is not None:
         a = _normalize_analysis(raw_analysis, base_date)
         if a is not None:
+            text = args.get("text")
+            has_text = isinstance(text, str) and len(text.strip()) >= 20
+            declared = _declared_item_count(raw_analysis)
+            missing = declared is not None and declared > len(a["items"])
             if not a["deadlines"] and not a["items"]:
-                text = args.get("text")
-                if isinstance(text, str) and len(text.strip()) >= 20:
+                if has_text:
                     return extract.analyze(text, base_date, str(args.get("title_hint") or "")), base_date, base_source
                 a["warnings"].append(
                     "analysis에 일정·항목 정보가 없습니다 — text를 함께 넘기면 문서를 다시 해석합니다"
+                )
+            elif missing and has_text:
+                return extract.analyze(text, base_date, str(args.get("title_hint") or "")), base_date, base_source
+            elif missing:
+                a["warnings"].append(
+                    f"analysis에 챙길 항목이 {len(a['items'])}개만 담겨 있습니다(원문 기준 {declared}개) — "
+                    "준비물·서류 목록이 빠진 경량 응답일 수 있습니다. "
+                    "text(원문)를 함께 넘기면 전체 항목으로 다시 해석합니다"
                 )
             return a, base_date, base_source
     text = args.get("text")
@@ -223,6 +245,9 @@ def _normalize_analysis(raw: dict, base_date: str) -> dict | None:
     audience = doc.get("audience") or []
     doc["audience"] = [audience] if isinstance(audience, str) else list(audience)
     doc.setdefault("venue", "")
+    doc.setdefault("gathering", "")
+    doc.setdefault("venues", {"event": doc.get("venue") or "", "gathering": doc.get("gathering") or "",
+                               "text": doc.get("venue") or doc.get("gathering") or ""})
     doc.setdefault("summary", "")
     doc.setdefault("sections", [])
     doc.setdefault("char_count", 0)
@@ -369,6 +394,7 @@ def parse_notice(args: dict) -> dict:
             "issuer": doc["issuer"],
             "audience": doc["audience"],
             "venue": doc["venue"],
+            "gathering": doc.get("gathering") or "",
             "summary": doc["summary"],
         },
         "stats": a["stats"],
@@ -468,7 +494,7 @@ def build_checklist(args: dict) -> dict:
     }
     links = [r.get("link") for r in full["checklist"]["items"] if r.get("link")]
     if links:
-        body["links"] = links[:3]
+        body["apply_links"] = links[:3]
     return _compact(_finish("build_checklist", body, base_date, src, a))
 
 
@@ -526,6 +552,7 @@ def diff_notices(args: dict) -> dict:
         "supplies": result["supplies"],
         "documents": result["documents"],
         "venue": result["venue"],
+        "gathering": result["gathering"],
         "cautions": result["cautions"],
         "titles": result["titles"],
         "warnings": _diff_warnings(result),
@@ -545,6 +572,199 @@ def _diff_warnings(result: dict) -> list[str]:
     if not result["change_count"]:
         return ["두 문서에서 달라진 일정·납부·준비물·서류를 찾지 못했습니다"]
     return []
+
+
+# ---------------------------------------------------------------------------
+# 여러 안내문 통합(merge_notices)
+# ---------------------------------------------------------------------------
+
+MERGE_EVENTS_MAX = 6
+MERGE_URGENT_MAX = 6
+MERGE_LINKS_MAX = 1
+
+
+def merge_notices(args: dict) -> dict:
+    """안내문 2~5건의 일정·마감·긴급 할 일·준비물을 합쳐 시간순으로 반환한다."""
+    try:
+        base_date, base_source = _base(args)
+    except ValueError as e:
+        return _error("invalid_input", str(e), "merge_notices")
+    notices = args.get("notices")
+    if not isinstance(notices, list) or not (2 <= len(notices) <= 5):
+        return _error("invalid_input", "notices는 안내문 원문 2~5건의 목록이어야 합니다", "merge_notices")
+    texts: list[str] = []
+    for i, value in enumerate(notices, start=1):
+        if not isinstance(value, str) or len(value.strip()) < 20:
+            return _error("invalid_input", f"notices[{i}] 안내문 원문이 필요합니다(최소 20자)", "merge_notices")
+        texts.append(value)
+
+    base = dt.date.fromisoformat(base_date)
+    analyses = [extract.analyze(t, base_date, "") for t in texts]
+
+    documents: list[dict] = []
+    events: list[dict] = []
+    urgent: list[dict] = []
+    supplies: list[dict] = []
+    supply_count = 0
+    calendar_links: list[dict] = []
+
+    for idx, a in enumerate(analyses, start=1):
+        title = a["document"]["title"]
+        documents.append({
+            "doc": idx,
+            "title": title[:16],
+            "events": len(a["deadlines"]),
+            "items": len(a["items"]),
+        })
+        for ev in a["deadlines"]:
+            anchor = ev["end"] if ev["is_deadline"] else ev["start"]
+            events.append({
+                "doc": idx,
+                "label": ev["label"],
+                "kind": ev["kind_label"],
+                "kind_code": ev["kind"],
+                "when": util.when_text(ev),
+                "d_day": D.d_day(base, anchor)["label"],
+                "start": ev["start"],
+                "start_time": ev["start_time"],
+                "deadline": ev["is_deadline"],
+                "event_id": ev["id"],
+            })
+        check = cl.build(a, base_date)
+        groups: dict[tuple, list[dict]] = {}
+        for it in check["items"]:
+            if it.get("due_days") is not None and 0 <= it["due_days"] <= 3:
+                groups.setdefault((it["category"], it.get("due"), it.get("due_time")), []).append(it)
+        for members in groups.values():
+            first = members[0]
+            urgent.append({
+                "doc": idx,
+                "item": (
+                    first["label"][:CHECK_LABEL_MAX]
+                    if len(members) == 1
+                    else _group_line(first["category"], [m["label"] for m in members])
+                ),
+                "cat": first["category"],
+                "due": _due_text(first),
+                "d_day": first["d_day"],
+                "due_days": first["due_days"],
+            })
+        supply_labels = [it["label"] for it in a["items"] if it["category"] in SUPPLY_CATS]
+        supply_count += len(supply_labels)
+        if supply_labels:
+            supplies.append({"doc": idx, "items": ", ".join(supply_labels)[:45]})
+        if a["deadlines"]:
+            fp = util.fingerprint({"document": a["document"], "deadlines": a["deadlines"],
+                                   "base_date": base_date})
+            built = ics_mod.build(a, fp, base_date, "챙김 일정", mode="compact")
+            deadline_ids = {ev["id"] for ev in a["deadlines"] if ev["is_deadline"]}
+            picked = [g for g in built["google_links"] if g["event_id"] in deadline_ids] or built["google_links"][:1]
+            for g in picked[:1]:
+                calendar_links.append({"doc": idx, "label": g["label"][:24], "url": g["url"]})
+
+    warnings = _merge_warnings(analyses)
+
+    events.sort(key=lambda e: (e["start"], e["start_time"] or "99:99",
+                               extract.KIND_ORDER.get(e["kind_code"], 99), e["doc"], e["label"]))
+    for n, row in enumerate(events, start=1):
+        row["id"] = f"M{n:02d}"
+    urgent.sort(key=lambda u: (u["due_days"], u["item"]))
+
+    deadlines = [e for e in events if e["deadline"]]
+    first = deadlines[0] if deadlines else (events[0] if events else None)
+    shown_events = events[:MERGE_EVENTS_MAX]
+    if len(shown_events) < len(events):
+        warnings.append(f"가까운 일정 {len(shown_events)}건만 표시(전체 {len(events)}건)")
+    body = {
+        "notice_count": len(analyses),
+        "documents": documents,
+        "counts": {
+            "events": len(events),
+            "deadlines": len(deadlines),
+            "items": sum(len(a["items"]) for a in analyses),
+            "supplies": supply_count,
+            "urgent": len(urgent),
+        },
+        "next": (
+            {"doc": first["doc"], "label": first["label"],
+             "d_day": first["d_day"], "when": first["when"]}
+            if first else None
+        ),
+        "urgent": [
+            {"doc": u["doc"], "item": u["item"], "cat": u["cat"], "due": u["due"], "d_day": u["d_day"]}
+            for u in urgent[:MERGE_URGENT_MAX]
+        ],
+        "events": [
+            {"doc": e["doc"], "label": e["label"], "when": e["when"],
+             "d_day": e["d_day"], **({"deadline": True} if e["deadline"] else {})}
+            for e in shown_events
+        ],
+        "supplies": supplies,
+        "calendar_links": calendar_links[:MERGE_LINKS_MAX],
+        "warnings": warnings,
+    }
+    result = _finish("merge_notices", body, base_date, base_source)
+    return _fit_merge(result)
+
+
+def _merge_warnings(analyses: list[dict]) -> list[str]:
+    """문서 여러 건의 경고를 한 벌로 모은다(같은 안내는 숫자만 합산)."""
+    year = reserve = 0
+    specific: list[str] = []
+    for idx, a in enumerate(analyses, start=1):
+        for w in a["warnings"]:
+            m = re.search(r"연도 표기가 없는 일정 (\d+)건", w)
+            if m:
+                year += int(m.group(1))
+                continue
+            m = re.search(r"순연되는 날짜 (\d+)건", w)
+            if m:
+                reserve += int(m.group(1))
+                continue
+            if w.startswith("시간 표기가 없는") or w.startswith("제출서류") or w.startswith("준비물 항목이 없"):
+                continue
+            line = f"{idx}번 문서: {w}"
+            if line not in specific:
+                specific.append(line[:80])
+    out: list[str] = []
+    if year:
+        out.append(f"연도 표기가 없는 일정 {year}건은 기준일 기준으로 추정했습니다")
+    if reserve:
+        out.append(f"우천 등 순연 예비일 {reserve}건은 일정이 아니라 예비일로 구분했습니다")
+    out += specific[:2]
+    return out
+
+
+def _fit_merge(result: dict, limit: int = MAX_TOOL_CHARS) -> dict:
+    """통합 응답이 2,000자를 넘지 않게 목록을 뒤에서부터 줄이고, 줄인 사실을 남긴다."""
+    note = "응답 2,000자 제한에 맞춰 일부 목록을 줄였습니다 — 문서별 상세는 analyze_notice로 확인할 수 있습니다"
+    reserve = len(note) + 20
+
+    def over() -> bool:
+        return _json_size(result) + reserve > limit
+
+    if _json_size(result) <= limit:
+        return result
+
+    trimmed: list[str] = []
+    for key, floor in (("calendar_links", 0), ("events", 5), ("urgent", 3),
+                       ("events", 3), ("supplies", 2), ("urgent", 1), ("events", 1)):
+        arr = list(result.get(key) or [])
+        while over() and len(arr) > floor:
+            arr = arr[:-1]
+            result[key] = arr
+            if key not in trimmed:
+                trimmed.append(key)
+    if over() and result.get("documents"):
+        result["documents"] = [
+            {"doc": d["doc"], "title": d["title"][:12], "events": d["events"], "items": d["items"]}
+            for d in result.get("documents") or []
+        ]
+        trimmed.append("documents")
+    if trimmed:
+        result["trimmed"] = True
+        result.setdefault("warnings", []).append(note)
+    return result
 
 
 def _compact(result: dict) -> dict:
@@ -575,7 +795,7 @@ def analyze_notice(args: dict) -> dict:
     checklist = _full_checklist(a, base_date, src).get("checklist") or {}
     doc = a["document"]
 
-    events = [_event_row(ev) for ev in deadlines["events"][:10]]
+    events = [_event_row(ev) for ev in deadlines["events"][:4]]
     counts = {
         "events": deadlines["counts"]["total"],
         "deadlines": deadlines["counts"]["hard"],
@@ -584,32 +804,31 @@ def analyze_notice(args: dict) -> dict:
         "supplies": a["stats"].get("supplies", 0),
         "payments": a["stats"].get("payments", 0),
     }
-    todo = [_todo_row(it) for it in checklist.get("items", [])]
-    urgent = [
-        {"item": it["label"][:CHECK_LABEL_MAX], "cat": it["category"],
-         "due": _due_text(it), "d_day": it.get("d_day")}
-        for it in checklist.get("items", [])
-        if it.get("due_days") is not None and 0 <= it["due_days"] <= 3
-    ]
+    urgent = _urgent_rows(checklist.get("items", []))
     # 긴급 항목은 urgent에 이미 들어가므로 todo에서는 빼서 같은 내용을 두 번 보내지 않는다.
     urgent_keys = {it["label"] for it in checklist.get("items", [])
                    if it.get("due_days") is not None and 0 <= it["due_days"] <= 3}
-    todo = [_todo_row(it) for it in checklist.get("items", []) if it["label"] not in urgent_keys]
+    todo = _todo_rows(checklist.get("items", []), urgent_keys)
 
     want_links = args.get("links", True) is not False
     want_kakao = bool(args.get("kakao", False))
-    export = _full_export(
-        a, base_date, src, "챙김 일정", mode="compact",
-        ics_note="※ 이번 응답에는 캘린더 파일을 넣지 않았습니다 — 챙김",
-    )
-    links: list[dict] = []
+    export: dict = {}
     filename = None
-    if export.get("ok"):
-        filename = export["filename_hint"]
+    if want_links or want_kakao:
+        export = _full_export(
+            a, base_date, src, "챙김 일정", mode="compact",
+            ics_note="※ 이번 응답에는 캘린더 파일을 넣지 않았습니다 — 챙김",
+        )
+        if export.get("ok"):
+            filename = export["filename_hint"]
+    elif a["deadlines"]:
+        # 링크도 카톡도 필요 없으면 ICS는 만들지 않고 파일 이름만 계산한다.
+        filename = ics_mod._filename(a)
+    calendar_links: list[dict] = []
+    if want_links and export.get("ok"):
         deadline_ids = {ev["id"] for ev in a["deadlines"] if ev["is_deadline"]}
-        picked = [g for g in export["google_links"] if g["event_id"] in deadline_ids] or export["google_links"][:3]
-        if want_links:
-            links = [{"label": g["label"], "url": g["url"], "event_id": g["event_id"]} for g in picked[:4]]
+        picked = [g for g in export["google_links"] if g["event_id"] in deadline_ids] or export["google_links"][:2]
+        calendar_links = [{"label": g["label"], "url": g["url"], "event_id": g["event_id"]} for g in picked[:1]]
 
     body = {
         "document": {
@@ -617,6 +836,7 @@ def analyze_notice(args: dict) -> dict:
             "type": doc["doc_type_label"],
             "issuer": doc["issuer"],
             "venue": doc["venue"],
+            "gathering": doc.get("gathering") or "",
             "summary": doc["summary"],
         },
         "counts": counts,
@@ -628,9 +848,9 @@ def analyze_notice(args: dict) -> dict:
         "events": events,
         "urgent": urgent,
         "todo": todo,
-        "links": links,
+        "calendar_links": calendar_links,
         "filename": filename,
-        "warnings": a["warnings"],
+        "warnings": _compact_warnings(a["warnings"]),
     }
     if want_kakao and export.get("ok"):
         body["kakao_text"] = export["kakao_text"]
@@ -639,16 +859,125 @@ def analyze_notice(args: dict) -> dict:
     return _compact(_fit(result))
 
 
-def _todo_row(item: dict) -> dict:
-    row = {"item": item["label"][:CHECK_LABEL_MAX], "cat": item["category"]}
-    due = _due_text(item)
-    if due:
-        row["due"] = due
-    if item.get("d_day"):
-        row["d_day"] = item["d_day"]
-    if item.get("required"):
-        row["required"] = True
-    return row
+SUPPLY_CATS = ("준비물", "복장")
+# 일정 항목은 events 목록에 그대로 담기므로 원샷 응답의 todo에서는 다시 쓰지 않는다.
+TODO_SKIP_CATS = ("일정",)
+GROUP_LINE_MAX = 90
+
+# 원샷 응답에서 한 줄로 묶어도 되는 일반 안내 경고(문서 해석 결과를 다시 말할 뿐인 것).
+_GENERIC_WARNINGS = (
+    (r"연도 표기가 없는 일정 (\d+)건", "연도 추정 {}건"),
+    (r"우천 등으로 순연되는 날짜 (\d+)건", "예비일 {}건"),
+    (r"시간 표기가 없는 일정 (\d+)건", "종일 {}건"),
+)
+
+
+def _compact_warnings(warnings: list[str]) -> list[str]:
+    """원샷 응답의 경고를 짧게 만든다.
+
+    문서 해석에 늘 붙는 일반 안내(연도 추정·예비일·종일)는 한 줄(참고: …)로 모으고,
+    사용자가 반드시 봐야 하는 경고(요일 불일치·과거 상대 날짜·누락)는 그대로 남긴다.
+    """
+    if not warnings:
+        return []
+    kept: list[str] = []
+    marks: list[str] = []
+    for w in warnings:
+        matched = False
+        for pattern, template in _GENERIC_WARNINGS:
+            m = re.search(pattern, w)
+            if m:
+                marks.append(template.format(m.group(1)))
+                matched = True
+                break
+        if matched:
+            continue
+        if w.startswith("제출서류 항목을 찾지 못했") or w.startswith("준비물 항목이 없"):
+            continue
+        kept.append(w)
+    if marks:
+        kept.append("참고: " + " · ".join(marks))
+    return kept
+
+
+def _todo_rows(items: list[dict], urgent_keys: set[str]) -> list[dict]:
+    """체크리스트를 원샷 응답용 한 줄씩으로 만든다.
+
+    - 일정 항목은 events 목록에 이미 있어 todo에서는 뺀다(같은 내용을 두 번 보내지 않는다).
+    - 같은 종류가 같은 기한이면 '서류 3개: A, B, C'·'준비물 5개: …'처럼 한 줄로 묶어
+      2,000자 제한 안에 체크리스트 전체가 들어가게 한다.
+    """
+    groups: dict[tuple, list[dict]] = {}
+    for it in items:
+        if it["label"] in urgent_keys or it["category"] in TODO_SKIP_CATS:
+            continue
+        key = (it["category"], it.get("due"), it.get("due_time"))
+        groups.setdefault(key, []).append(it)
+
+    rows: list[dict] = []
+    for members in groups.values():
+        first = members[0]
+        cat = first["category"]
+        row: dict = {"cat": cat}
+        if len(members) == 1:
+            row["item"] = first["label"][:CHECK_LABEL_MAX]
+            if first.get("required"):
+                row["required"] = True
+        else:
+            row["item"] = _group_line(cat, [m["label"] for m in members])
+            if any(m.get("required") for m in members):
+                row["required"] = True
+        due = _due_text(first)
+        if due:
+            row["due"] = due
+        if first.get("d_day"):
+            row["d_day"] = first["d_day"]
+        rows.append(row)
+    return rows
+
+
+def _urgent_rows(items: list[dict]) -> list[dict]:
+    """D-0~D-3 항목. 같은 종류·같은 기한은 한 줄로 묶어 응답을 짧게 유지한다."""
+    groups: dict[tuple, list[dict]] = {}
+    for it in items:
+        days = it.get("due_days")
+        if days is None or not (0 <= days <= 3):
+            continue
+        groups.setdefault((it["category"], it.get("due"), it.get("due_time")), []).append(it)
+    rows: list[dict] = []
+    for members in groups.values():
+        first = members[0]
+        row: dict = {"cat": first["category"]}
+        if len(members) == 1:
+            row["item"] = first["label"][:CHECK_LABEL_MAX]
+        else:
+            row["item"] = _group_line(first["category"], [m["label"] for m in members])
+        due = _due_text(first)
+        if due:
+            row["due"] = due
+        if first.get("d_day"):
+            row["d_day"] = first["d_day"]
+        rows.append(row)
+    return rows
+
+
+def _group_line(cat: str, labels: list[str]) -> str:
+    """'서류 3개: A, B, C' — 항목 이름은 중간에서 자르지 않고 통째로 넣는다."""
+    head = f"{cat} {len(labels)}개: "
+    names = ", ".join(_bare_label(labels))
+    if len(head + names) <= GROUP_LINE_MAX:
+        return head + names
+    keep: list[str] = []
+    for name in _bare_label(labels):
+        if len(head + ", ".join(keep + [name])) > GROUP_LINE_MAX - 1:
+            break
+        keep.append(name)
+    return head + ", ".join(keep) + "…"
+
+
+def _bare_label(labels: list[str]) -> list[str]:
+    """'확인: …'처럼 종류를 다시 붙인 항목은 종류 접두어를 걷어 낸다."""
+    return [re.sub(r"^확인:\s*", "", label) for label in labels]
 
 
 def _due_text(item: dict) -> str | None:
@@ -665,11 +994,15 @@ def _fit(result: dict, limit: int = MAX_TOOL_CHARS) -> dict:
     줄인 사실은 trimmed 플래그와 경고로 남긴다(자르고 숨기지 않는다).
     경고 문구가 들어갈 자리까지 미리 계산해, 결과는 항상 상한 이내로 돌려준다.
     """
-    note = "응답 2,000자 제한에 맞춰 목록을 줄였습니다 — 전체는 extract_deadlines·build_checklist로 나눠 받으세요"
-    reserve = len(note) + 24  # 경고 문구·trimmed 플래그가 차지할 자리
+    note = "응답 2,000자 제한에 맞춰 일부 목록을 줄였습니다 — 전체는 도구를 나눠 확인할 수 있습니다"
+    reserve = len(note) + 20  # 경고 문구·trimmed 플래그가 차지할 자리
 
     def size() -> int:
         return _json_size(result)
+
+    # 상한 이내면 손대지 않는다(줄일 필요가 없는데 링크를 빼지 않는다).
+    if size() <= limit:
+        return result
 
     def over() -> bool:
         return size() + reserve > limit
@@ -699,26 +1032,27 @@ def _fit(result: dict, limit: int = MAX_TOOL_CHARS) -> dict:
             result["kakao_text"] = "\n".join(lines)
             trimmed.append("kakao")
 
-    # 우선순위가 낮은 것부터: 카톡 문구 → 링크 개수 → 할 일 목록 → 일정 목록 → 긴급(가장 나중)
+    # 우선순위가 낮은 것부터: 카톡 → 캘린더 링크 → 일정 목록 → 문서 요약 → 그 밖의 필드
     shrink_kakao(5)
-    shrink_list("links", 1)
-    shrink_list("todo", 5)
-    shrink_list("todo", 2)
+    shrink_list("calendar_links", 0)
     shrink_list("events", 3)
-    shrink_list("events", 2)
+    doc0 = dict(result.get("document") or {})
+    if over() and len(doc0.get("summary") or "") > 90:
+        doc0["summary"] = (doc0["summary"] or "")[:90].rstrip() + "…"
+        result["document"] = doc0
+        trimmed.append("summary")
     shrink_kakao(2)
-    shrink_list("urgent", 3)
-    shrink_list("links", 0)
-    shrink_list("urgent", 1)
-    shrink_list("todo", 0)
+    shrink_list("events", 2)
+    shrink_list("events", 1)
 
     if over():
         doc = dict(result.get("document") or {})
         summary = doc.get("summary") or ""
-        if len(summary) > 120:
-            doc["summary"] = summary[:120].rstrip() + "…"
+        if len(summary) > 110:
+            doc["summary"] = summary[:110].rstrip() + "…"
             result["document"] = doc
-            trimmed.append("summary")
+            if "summary" not in trimmed:
+                trimmed.append("summary")
     if over() and result.get("filename"):
         result.pop("filename", None)
         trimmed.append("filename")
@@ -730,9 +1064,18 @@ def _fit(result: dict, limit: int = MAX_TOOL_CHARS) -> dict:
         trimmed.append("next")
     if over():
         doc = dict(result.get("document") or {})
+        doc.pop("gathering", None)
+        result["document"] = doc
+        trimmed.append("gathering")
+    if over():
+        doc = dict(result.get("document") or {})
         doc.pop("venue", None)
         result["document"] = doc
         trimmed.append("venue")
+    shrink_list("urgent", 2)
+    shrink_list("urgent", 1)
+    shrink_list("todo", 3)
+    shrink_list("todo", 1)
 
     if trimmed:
         result["trimmed"] = True
@@ -812,11 +1155,11 @@ TOOLS = [
             "properties": {
                 "text": _TEXT_PROP,
                 "base_date": _BASE_PROP,
-                "analysis": {"type": "object", "description": "앞 도구의 결과(선택)"},
+                "analysis": {"type": "object", "description": "다른 도구의 결과 객체(선택)"},
                 "links": {
                     "type": "boolean",
                     "default": True,
-                    "description": "구글 캘린더 링크 포함(마감 일정 우선, 최대 4개)",
+                    "description": "구글 캘린더 링크 포함 여부(마감 일정 최대 4개)",
                 },
                 "kakao": {"type": "boolean", "default": False, "description": "카톡 붙여넣기 문구 포함"},
             },
@@ -862,7 +1205,7 @@ TOOLS = [
                 "base_date": _BASE_PROP,
                 "analysis": {
                     "type": "object",
-                    "description": "parse_notice 결과 객체(선택).",
+                    "description": "다른 도구의 결과 객체(선택).",
                 },
             },
             "anyOf": [{"required": ["text"]}, {"required": ["analysis"]}],
@@ -873,18 +1216,19 @@ TOOLS = [
         "name": "build_checklist",
         "title": "체크리스트 생성",
         "description": (
-            "일정·준비물·제출서류·납부를 '무엇을 언제까지' 순서로 정렬한 체크리스트로 만듭니다. "
+            "일정·준비물·제출서류·납부를 '무엇을 언제까지' 기준으로 정렬한 체크리스트로 만듭니다. "
             "각 항목은 item(할 일), cat(서류·납부·준비물·복장·일정·확인), due(12/08 16:00 형식), "
             "d_day를 담고, 꼭 해야 하는 항목만 required: true 입니다. "
-            "서류는 제출 마감에, 준비물은 행사일에, 납부는 납부 기한에 자동으로 기한을 붙입니다. "
-            "스쿨뱅킹·자동이체·CMS 출금은 note에 '출금일 전 계좌 잔액 확인'을 답니다."
+            "서류는 제출 마감에, 준비물은 행사 전날에, 납부는 납부 기한에 자동으로 기한을 붙입니다. "
+            "스쿨뱅킹·자동이체·CMS 출금은 note에 '출금일 전 계좌 잔액 확인'을 답니다. "
+            "신청 링크는 apply_links 필드에 담깁니다."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "text": _TEXT_PROP,
                 "base_date": _BASE_PROP,
-                "analysis": {"type": "object", "description": "앞 도구의 결과(선택)"},
+                "analysis": {"type": "object", "description": "다른 도구의 결과 객체(선택)"},
             },
             "anyOf": [{"required": ["text"]}, {"required": ["analysis"]}],
         },
@@ -904,7 +1248,7 @@ TOOLS = [
             "properties": {
                 "text": _TEXT_PROP,
                 "base_date": _BASE_PROP,
-                "analysis": {"type": "object", "description": "앞 도구의 결과(선택)"},
+                "analysis": {"type": "object", "description": "다른 도구의 결과 객체(선택)"},
                 "calendar_name": {"type": "string", "description": "캘린더 이름", "default": "챙김 일정"},
                 "ics": {
                     "type": "string",
@@ -938,6 +1282,34 @@ TOOLS = [
         },
         "annotations": {"readOnlyHint": True, "idempotentHint": True},
     },
+    {
+        "name": "merge_notices",
+        "title": "여러 안내문 통합 정리",
+        "description": (
+            "안내문 원문 2~5건을 받아 각 문서의 일정·마감·긴급 할 일(D-0~D-3)·준비물을 "
+            "기준일(base_date)로 합산하고 시간순으로 정렬해 2,000자 이내 JSON으로 반환합니다. "
+            "응답에는 문서별 요약(documents), 통합 일정(events), 긴급 할 일(urgent), "
+            "문서별 준비물(supplies), 구글 캘린더 링크(calendar_links)가 포함됩니다."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "notices": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 2,
+                    "maxItems": 5,
+                    "description": (
+                        "안내문 원문 텍스트 목록(2~5건). 유치원·어린이집 알림장, "
+                        "초등학교 가정통신문, 공고문을 지원합니다."
+                    ),
+                },
+                "base_date": _BASE_PROP,
+            },
+            "required": ["notices"],
+        },
+        "annotations": {"readOnlyHint": True, "idempotentHint": True},
+    },
 ]
 
 HANDLERS = {
@@ -947,6 +1319,7 @@ HANDLERS = {
     "build_checklist": build_checklist,
     "export_ics_calendar": export_ics_calendar,
     "diff_notices": diff_notices,
+    "merge_notices": merge_notices,
 }
 
 

@@ -76,6 +76,14 @@ FORM_HOSTS = (
 
 # 계좌번호: 123-456-789012 · 110-1234-567890 같은 3~4마디 숫자(하이픈/공백).
 ACCOUNT_RE = re.compile(r"(?<!\d)(\d{2,6}[- ]\d{2,6}[- ]\d{2,7})(?!\d)")
+# 전화번호 지역번호·대표번호 — 계좌번호로 보지 않는다.
+PHONE_AREAS = {
+    "02", "031", "032", "033", "041", "042", "043", "044",
+    "051", "052", "053", "054", "055", "061", "062", "063", "064",
+    "070", "080", "010", "011", "016", "017", "018", "019",
+}
+PHONE_REPRESENTATIVE_RE = re.compile(r"^1[5-9]\d{2}$")
+DATE_LIKE_RE = re.compile(r"^(?:19|20)\d{2}[-./ ]\d{1,2}[-./ ]\d{1,2}$")
 BANK_RE = re.compile(
     r"(KB국민|국민|신한|우리|하나|NH농협|농협|IBK기업|기업|카카오뱅크|토스뱅크|케이뱅크|"
     r"SC제일|씨티|수협|대구|부산|경남|광주|전북|제주|새마을|우체국|산업)\s*은행?"
@@ -107,6 +115,39 @@ def is_form_url(url: str) -> bool:
     return any(h in low for h in FORM_HOSTS)
 
 
+def is_phone_number(text: str) -> bool:
+    """02-123-4567 · 031-123-4567 · 010-1234-5678 · 1588-1234 같은 전화번호인지."""
+    parts = [p for p in re.split(r"[-\s]+", (text or "").strip()) if p]
+    if len(parts) < 2:
+        return False
+    head = parts[0]
+    if head in PHONE_AREAS:
+        return True
+    if len(head) == 4 and PHONE_REPRESENTATIVE_RE.match(head):
+        return True
+    return False
+
+
+def looks_like_account(text: str) -> bool:
+    """계좌번호로 볼 수 있는 숫자열인지(전화번호·날짜·짧은 숫자는 제외)."""
+    s = (text or "").strip()
+    if is_phone_number(s) or DATE_LIKE_RE.match(s):
+        return False
+    return len(re.sub(r"\D", "", s)) >= 9
+
+
+def mask_accounts_in(text: str) -> str:
+    """문장 안의 계좌번호를 모두 끝 4자리만 남긴 값으로 바꾼다(근거 인용·시연 응답 공통)."""
+    if not text:
+        return text
+
+    def _sub(m: re.Match) -> str:
+        found = m.group(0)
+        return mask_account(found) if looks_like_account(found) else found
+
+    return ACCOUNT_RE.sub(_sub, text)
+
+
 def mask_account(account: str) -> str:
     """계좌번호는 끝 4자리만 남기고 가린다(도구 응답에 원문 계좌를 남기지 않는다)."""
     digits = re.sub(r"\D", "", account or "")
@@ -124,7 +165,8 @@ def mask_account(account: str) -> str:
 
 
 def quote(line: str, limit: int = 120) -> str:
-    s = line.strip()
+    """근거 인용문. 계좌번호는 원문을 남기지 않고 마스킹한 뒤 자른다."""
+    s = mask_accounts_in(line.strip())
     if len(s) > limit:
         s = s[:limit].rstrip() + "…"
     return s

@@ -37,7 +37,8 @@ SERVER_INFO = {"name": "chaenggim", "title": "챙김 — 안내문 정리 MCP", 
 INSTRUCTIONS = (
     "한국어 안내문·공고문 원문에서 일정·마감(D-day)·준비물·제출서류·납부·장소를 추출해 "
     "구조화 JSON과 캘린더(.ics·구글 캘린더 링크)로 반환하는 도구 모음입니다. "
-    "유치원·어린이집 알림장, 초등학교 가정통신문, 공모전 요강, 지원사업 공고, 아파트 관리공고를 지원합니다."
+    "유치원·어린이집 알림장, 초등학교 가정통신문, 공모전 요강, 지원사업 공고, 아파트 관리공고를 "
+    "지원하며, 안내문 2~5건을 시간순으로 합치는 통합 도구(merge_notices)도 포함합니다."
 )
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 

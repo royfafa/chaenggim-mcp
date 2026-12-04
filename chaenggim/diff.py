@@ -204,8 +204,10 @@ def _method_kr(method) -> str:
 
 def _summary(events_changed: list[dict], events_added: list[dict], events_removed: list[dict],
              payments: dict, supplies: dict, documents: dict,
-             venue: dict | None = None, cautions: dict | None = None) -> str:
+             venue: dict | None = None, cautions: dict | None = None,
+             gathering: dict | None = None) -> str:
     venue = venue or {"changed": None, "added": None, "removed": None}
+    gathering = gathering or {"changed": None, "added": None, "removed": None}
     cautions = cautions or {"changed": [], "added": [], "removed": []}
     lines: list[str] = []
     if events_added:
@@ -220,6 +222,12 @@ def _summary(events_changed: list[dict], events_added: list[dict], events_remove
         lines.append(f"장소 추가 {venue['added']}")
     elif venue["removed"]:
         lines.append(f"장소 삭제 {venue['removed']}")
+    if gathering["changed"]:
+        lines.append(f"집결 장소 변경 {gathering['changed']['before']} → {gathering['changed']['after']}")
+    elif gathering["added"]:
+        lines.append(f"집결 장소 추가 {gathering['added']}")
+    elif gathering["removed"]:
+        lines.append(f"집결 장소 삭제 {gathering['removed']}")
     for pay in payments["changed"][:3]:
         extra = f" · {pay['method']}" if pay.get("method") else ""
         lines.append(f"납부 변경 {pay['label']} {pay['before']} → {pay['after']}{extra}")
@@ -243,7 +251,7 @@ def _summary(events_changed: list[dict], events_added: list[dict], events_remove
         lines.append("서류 삭제 " + ", ".join(documents["removed"][:4]))
     if not lines:
         return "두 안내문에서 챙길 일정·장소·유의사항·납부·준비물·서류 변경을 찾지 못했습니다."
-    count = _count(events_changed, events_added, events_removed, payments, supplies, documents, venue, cautions)
+    count = _count(events_changed, events_added, events_removed, payments, supplies, documents, venue, cautions, gathering)
     return f"달라진 점 {count}가지 — " + " / ".join(lines)
 
 
@@ -253,14 +261,17 @@ def _cut(text: str, limit: int = 40) -> str:
 
 
 def _count(events_changed, events_added, events_removed, payments, supplies, documents,
-           venue: dict, cautions: dict) -> int:
+           venue: dict, cautions: dict, gathering: dict | None = None) -> int:
+    gathering = gathering or {"changed": None, "added": None, "removed": None}
     venue_n = 1 if (venue["changed"] or venue["added"] or venue["removed"]) else 0
+    gathering_n = 1 if (gathering["changed"] or gathering["added"] or gathering["removed"]) else 0
     return (
         len(events_added) + len(events_removed) + len(events_changed)
         + len(payments["changed"]) + len(payments["added"]) + len(payments["removed"])
         + len(supplies["added"]) + len(supplies["removed"])
         + len(documents["added"]) + len(documents["removed"])
         + venue_n
+        + gathering_n
         + len(cautions["changed"]) + len(cautions["added"]) + len(cautions["removed"])
     )
 
@@ -285,17 +296,21 @@ def compare(old_doc: dict, new_doc: dict) -> dict:
     )
     documents = _compare_items(_items_of(old_doc, "서류"), _items_of(new_doc, "서류"), _norm_label)
     venue = _compare_venue(old_doc["document"].get("venue", ""), new_doc["document"].get("venue", ""))
+    gathering = _compare_venue(
+        old_doc["document"].get("gathering", ""), new_doc["document"].get("gathering", "")
+    )
     cautions = _compare_cautions(old_doc.get("cautions") or [], new_doc.get("cautions") or [])
 
-    count = _count(changed, added, removed, payments, supplies, documents, venue, cautions)
+    count = _count(changed, added, removed, payments, supplies, documents, venue, cautions, gathering)
     return {
         "change_count": count,
-        "summary": _summary(changed, added, removed, payments, supplies, documents, venue, cautions),
+        "summary": _summary(changed, added, removed, payments, supplies, documents, venue, cautions, gathering),
         "events": {"added": added, "removed": removed, "changed": changed},
         "payments": payments,
         "supplies": supplies,
         "documents": documents,
         "venue": venue,
+        "gathering": gathering,
         "cautions": cautions,
         "same_event_count": len(pairs) - len(changed),
         "titles": {"before": old_doc["document"]["title"], "after": new_doc["document"]["title"]},

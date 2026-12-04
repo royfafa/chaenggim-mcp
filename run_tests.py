@@ -219,7 +219,7 @@ CHANGE_TEXT = """[키즈노트] ○○어린이집 알림장
 """
 
 TOOL_NAMES = ["analyze_notice", "parse_notice", "extract_deadlines", "build_checklist", "export_ics_calendar"]
-EXPECTED_TOOLS = 6
+EXPECTED_TOOLS = 7
 SIZE_LIMIT = 2000
 DIFF_SIZE_LIMIT = 1400
 
@@ -255,6 +255,54 @@ LINK_TEXT = """[공모전] ○○시 청년 아이디어 공모전 요강
 제출서류: 신청서 1부, 기획서 1부
 제출 기한: 12/20 18:00까지 이메일 제출
 """
+
+# --- v1.5 검증용 문서 ----------------------------------------------------
+# 두 글자 일정명(견학·소풍·상담·개학) + 날짜 선행 줄
+TWO_CHAR_TEXT = """[안내] ○○유치원 알림장
+
+오늘도 아이들이 즐겁게 놀았어요.
+12/10 견학
+12/12 소풍
+12/15 상담
+12/20 개학
+"""
+
+# 계좌 마스킹·전화번호 오인 확인
+MASK_TEXT = """[안내] ○○재단 어린이 그림 공모전
+
+접수 기간: 2026. 12. 5.(토) ~ 2026. 12. 20.(일) 18:00
+참가비: 10,000원 (○○은행 123-456-789012 예금주 ○○재단)
+납부 문의: 031-123-4567
+제출서류: 참가 신청서 1부
+"""
+
+# 기준일(2026-12-05 토요일)에서 '이번 주 금요일'은 이미 지난 날(12/04)
+PAST_REL_TEXT = """[안내] ○○초등학교 참가 안내
+
+이번 주 금요일까지 참가비 5,000원 납부
+제출서류: 참가 동의서 1부
+"""
+
+# 연도가 모두 명시된 문서 — '연도 표기가 없는 일정' 경고가 붙으면 오집계
+YEAR_TEXT = """[안내] ○○유치원 현장학습 안내
+
+2026. 12. 10.(목) 09:00 현장학습
+우천 시 2026. 12. 17.(목)로 순연
+내일까지 참가 동의서 제출
+"""
+
+# 행사장과 집결지가 다른 줄에 적힌 문서
+VENUE_SPLIT_TEXT = """[공모전] ○○시 청년 아이디어 공모전
+
+행사 장소: 수원시청 대강당
+집결 장소: 수원역 3번 출구
+접수 기간: 2026. 12. 5.(토) ~ 2026. 12. 20.(일) 18:00
+제출서류: 참가 신청서 1부
+"""
+
+VENUE_SPLIT_NEW = VENUE_SPLIT_TEXT.replace(
+    "행사 장소: 수원시청 대강당", "행사 장소: 수원컨벤션센터 컨벤션홀"
+).replace("집결 장소: 수원역 3번 출구", "집결 장소: 수원역 4번 출구")
 
 
 def tool_sizes() -> list[list]:
@@ -436,7 +484,7 @@ def v13_checks() -> list[tuple[str, bool]]:
     an = tools.call_tool("analyze_notice", {"text": s1_text, "base_date": BASE})
     checks.append(("기능1: analyze_notice 한 번에 요약·일정·긴급·체크리스트·링크·지문",
                    an["ok"] and an["document"]["summary"] and an["events"] and an["urgent"]
-                   and an["todo"] and an["links"] and an["fingerprint"]))
+                   and an["todo"] and an["calendar_links"] and an["fingerprint"]))
     full1 = tools.run_all({"text": s1_text, "base_date": BASE})
     urg_all = full1["checklist"].get("urgent") or []
     checks.append(("기능1: D-0~D-3 긴급 항목 4건 분리(s1 전체 체크리스트)",
@@ -450,7 +498,7 @@ def v13_checks() -> list[tuple[str, bool]]:
     checks.append(("기능1: 샘플 5종 × 옵션 4종 모두 <= 2,000자", not heavy))
     nl = tools.call_tool("analyze_notice", {"text": s1_text, "base_date": BASE, "links": False, "kakao": True})
     checks.append(("기능1: links:false=링크 없음 · kakao:true=카톡 문구 포함",
-                   nl["links"] == [] and "📌" in nl["kakao_text"]))
+                   nl["calendar_links"] == [] and "📌" in nl["kakao_text"]))
     runs = [tools.call_tool("analyze_notice", {"text": s1_text, "base_date": BASE}) for _ in range(5)]
     checks.append(("기능1: analyze_notice 5회 재실행 지문 동일", len({r["fingerprint"] for r in runs}) == 1))
 
@@ -476,7 +524,7 @@ def v13_checks() -> list[tuple[str, bool]]:
     acc = (lp["document"].get("accounts") or [None])[0]
     acc_text = acc["masked"] if isinstance(acc, dict) else (acc or "")
     checks.append(("기능3: 구글폼 신청 URL 추출", any("forms.gle" in u for u in lp["document"].get("links", []))))
-    checks.append(("기능3: 체크리스트에 신청 링크 연결", any("forms.gle" in (u or "") for u in (lc.get("links") or []))))
+    checks.append(("기능3: 체크리스트에 신청 링크 연결(apply_links)", any("forms.gle" in (u or "") for u in (lc.get("apply_links") or []))))
     checks.append(("기능3: 계좌는 끝 4자리만(***-***-**9012)",
                    acc_text.endswith("9012") and acc_text.count("*") >= 4))
     payload = json.dumps([lp, lc], ensure_ascii=False)
@@ -488,12 +536,15 @@ def v13_checks() -> list[tuple[str, bool]]:
         "수원 자연학습원 (집결: 어린이집 정문 09:20)",
     ).replace("12. 17.(목)로 순연", "12. 18.(금)로 순연")
     dv = tools.call_tool("diff_notices", {"old_text": s4_text, "new_text": new_s4, "base_date": BASE})
-    checks.append(("기능4: 장소(집결) 변경 감지",
+    checks.append(("기능4: 장소(행사장) 변경 감지",
                    (dv["venue"]["changed"] or {}).get("after", "").startswith("수원 자연학습원")))
+    checks.append(("기능4: 집결 장소 변경도 따로 감지(v1.5 분리 비교)",
+                   (dv["gathering"]["changed"] or {}).get("after", "").startswith("어린이집 정문")))
     checks.append(("기능4: 유의사항(우천 순연) 변경 감지",
                    len(dv["cautions"]["changed"]) == 1 and "12. 18." in dv["cautions"]["changed"][0]["after"]))
-    checks.append(("기능4: 바뀐 점 3가지·요약에 장소·유의사항 포함",
-                   dv["change_count"] == 3 and "장소 변경" in dv["summary"] and "유의사항 변경" in dv["summary"]))
+    checks.append(("기능4: 바뀐 점 4가지(일정·행사장·집결지·유의사항)·요약 포함",
+                   dv["change_count"] == 4 and "장소 변경" in dv["summary"] and "집결 장소 변경" in dv["summary"]
+                   and "유의사항 변경" in dv["summary"]))
     checks.append(("기능4: diff 응답 <= %d자" % DIFF_SIZE_LIMIT,
                    len(json.dumps(dv, ensure_ascii=False)) <= DIFF_SIZE_LIMIT))
 
@@ -504,6 +555,226 @@ def v13_checks() -> list[tuple[str, bool]]:
                    and all(u["d_day"] in ("D-DAY", "D-1", "D-2", "D-3") for u in bc["urgent"])))
     checks.append(("기능5: urgent 항목은 체크리스트 목록에도 그대로 있음",
                    {u["item"] for u in bc["urgent"]} <= {it["item"] for it in bc["items"]}))
+    return checks
+
+
+def _declared_count(resp: dict, cat: str) -> int:
+    """응답의 todo·urgent에 적힌 종류별 항목 수('서류 3개: …'는 3으로 센다)."""
+    n = 0
+    for row in (resp.get("todo") or []) + (resp.get("urgent") or []):
+        if row.get("cat") != cat:
+            continue
+        m = re.match(r"^.+? (\d+)개: ", row.get("item") or "")
+        n += int(m.group(1)) if m else 1
+    return n
+
+
+def _schema_texts(schema) -> list[str]:
+    out: list[str] = []
+    if isinstance(schema, dict):
+        for key, value in schema.items():
+            if key == "description" and isinstance(value, str):
+                out.append(value)
+            elif key in ("properties", "items") or isinstance(value, (dict, list)):
+                out.extend(_schema_texts(value))
+    elif isinstance(schema, list):
+        for value in schema:
+            out.extend(_schema_texts(value))
+    return out
+
+
+def v15_checks() -> list[tuple[str, bool]]:
+    """v1.5 — 버그·구조 개선 8건 + 신규 기능 2건(merge_notices·행사장/집결지 분리) + 보안 검수 문구."""
+    checks: list[tuple[str, bool]] = []
+    s1_text = read(SAMPLES[0][1])
+    s4_text = read(SAMPLES[3][1])
+    s5_text = read(SAMPLES[4][1])
+
+    # 1) analysis 경량 응답 누락 경고
+    parsed = tools.call_tool("parse_notice", {"text": s4_text, "base_date": BASE})
+    gap = tools.call_tool("build_checklist", {"analysis": parsed, "base_date": BASE})
+    full_total = tools.call_tool("build_checklist", {"text": s4_text, "base_date": BASE})["total"]
+    gap_warn = " ".join(gap.get("warnings") or [])
+    checks.append(("버그1: parse_notice(경량)를 analysis로 넘기면 항목 누락을 경고",
+                   "경량 응답" in gap_warn and "text(원문)" in gap_warn))
+    checks.append(("버그1: 경고에 원문 기준 개수와 실제 개수를 함께 표시",
+                   f"{parsed['stats']['items']}개" in gap_warn and gap["total"] < parsed["stats"]["items"]))
+    with_text = tools.call_tool("build_checklist", {"analysis": parsed, "text": s4_text, "base_date": BASE})
+    checks.append(("버그1: analysis + text를 함께 주면 전체 항목으로 다시 해석",
+                   with_text["total"] == full_total))
+    one = tools.call_tool("analyze_notice", {"text": s4_text, "base_date": BASE})
+    one_gap = tools.call_tool("build_checklist", {"analysis": one, "base_date": BASE})
+    checks.append(("버그1: analyze_notice 결과를 analysis로 넘겨도 누락 경고",
+                   "경량 응답" in " ".join(one_gap.get("warnings") or [])))
+
+    # 2) 두 글자 일정명
+    two = tools.call_tool("extract_deadlines", {"text": TWO_CHAR_TEXT, "base_date": BASE})
+    labels = {e["label"] for e in two.get("events") or []}
+    checks.append(("버그2: '12/10 견학' → 일정명 '견학'(윗줄 문장 아님)", "견학" in labels))
+    checks.append(("버그2: '12/12 소풍' → 일정명 '소풍'", "소풍" in labels))
+    checks.append(("버그2: '12/15 상담' → 일정명 '상담'", "상담" in labels))
+    checks.append(("버그2: '12/20 개학' → 일정명 '개학'", "개학" in labels))
+    checks.append(("버그2: 두 글자 일정 4건 모두 날짜도 맞음",
+                   [(e["label"], e["when"][:10]) for e in two["events"]] == [
+                       ("견학", "2026-12-10"), ("소풍", "2026-12-12"),
+                       ("상담", "2026-12-15"), ("개학", "2026-12-20")]))
+
+    # 3) 계좌 마스킹 + 전화번호 오인 제외
+    masked_analysis = extract.analyze(MASK_TEXT, BASE)
+    accounts = masked_analysis["document"]["accounts"]
+    acc = accounts[0] if accounts else None
+    checks.append(("버그3: 전화번호(031-123-4567)는 계좌로 잡지 않음(계좌 1건만)", len(accounts) == 1))
+    checks.append(("버그3: 계좌는 끝 4자리만 남긴 마스킹 값",
+                   bool(acc) and acc["masked"] == "***-***-**9012"))
+    full_ics = tools.call_tool("export_ics_calendar", {"text": MASK_TEXT, "base_date": BASE, "ics": "full"})
+    checks.append(("버그3: ics:full 근거 인용에도 원문 계좌 미노출", "123-456-789012" not in full_ics["ics"]))
+    checks.append(("버그3: ics:full 인용에 마스킹 값은 남음",
+                   "***-***-**9012" in util.quote("참가비: 10,000원 (○○은행 123-456-789012 예금주 ○○재단)")))
+    demo = tools.run_all({"text": MASK_TEXT, "base_date": BASE})
+    checks.append(("버그3: /api/analyze(시연 응답)에도 원문 계좌 미노출",
+                   "123-456-789012" not in json.dumps(demo, ensure_ascii=False)))
+    checks.append(("버그3: 근거 인용의 전화번호는 그대로 유지(마스킹 안 함)",
+                   util.quote("납부 문의: 031-123-4567") == "납부 문의: 031-123-4567"))
+
+    # 4) 준비물 한 줄 묶음 → 체크리스트가 2,000자 안에 전부
+    coverage_ok, coverage_rows = True, []
+    for sid, fname, _label in SAMPLES:
+        text = read(fname)
+        checklist = tools.call_tool("build_checklist", {"text": text, "base_date": BASE})
+        resp = tools.call_tool("analyze_notice", {"text": text, "base_date": BASE})
+        for cat, n in checklist["counts"].items():
+            if cat == "일정":  # 일정 항목은 events 목록으로 대신 담긴다
+                continue
+            got = _declared_count(resp, cat)
+            coverage_rows.append(f"{sid}:{cat} {got}/{n}")
+            if got != n:
+                coverage_ok = False
+        if resp["counts"]["items"] != checklist["total"]:
+            coverage_ok = False
+    checks.append(("버그4: 샘플 5종 모두 todo·urgent에 체크리스트가 빠짐없이 담김", coverage_ok))
+    an4 = tools.call_tool("analyze_notice", {"text": s4_text, "base_date": BASE})
+    supply_row = next((r for r in an4["todo"] if r["cat"] == "준비물"), None)
+    checks.append(("버그4: 준비물은 '준비물 N개: …' 한 줄로 묶임",
+                   bool(supply_row) and supply_row["item"].startswith("준비물 5개: ")))
+    checks.append(("버그4: 같은 종류가 같은 기한이면 서류도 한 줄로 묶임",
+                   any(r["cat"] == "서류" and r["item"].startswith("서류 3개: ") for r in an4["todo"])))
+    sizes = [len(json.dumps(tools.call_tool("analyze_notice", {"text": read(fname), "base_date": BASE}),
+                            ensure_ascii=False)) for _sid, fname, _l in SAMPLES]
+    checks.append(("버그4: analyze_notice 기본 응답 5종 모두 2,000자 이내", all(s <= SIZE_LIMIT for s in sizes)))
+    checks.append(("버그4: 체크리스트가 잘리지 않음(trimmed여도 todo 종류는 그대로)",
+                   {r["cat"] for r in an4["todo"]} >= {"납부", "서류", "준비물", "복장", "확인", "신청"}))
+
+    # 5) 과거 요일 경고
+    past = tools.call_tool("extract_deadlines", {"text": PAST_REL_TEXT, "base_date": "2026-12-05"})
+    fri = find_event(past, "참가비")
+    checks.append(("버그5: 기준일 토요일에 '이번 주 금요일'은 12/04(과거)로 계산",
+                   bool(fri) and fri["when"].startswith("2026-12-04") and fri.get("past") is True))
+    checks.append(("버그5: 과거로 계산된 상대 날짜에 경고를 남김",
+                   any("과거" in w for w in past.get("warnings") or [])))
+    future = tools.call_tool("extract_deadlines", {"text": PAST_REL_TEXT, "base_date": BASE})
+    checks.append(("버그5: 미래로 계산되는 기준일에는 불필요한 경고 없음",
+                   not any("과거" in w for w in future.get("warnings") or [])))
+
+    # 6) 연도 경고 오집계
+    yr = tools.call_tool("extract_deadlines", {"text": YEAR_TEXT, "base_date": BASE})
+    checks.append(("버그6: 연도가 모두 명시된 문서에는 '연도 표기가 없는' 경고 없음",
+                   not any("연도 표기가 없는" in w for w in yr.get("warnings") or [])))
+    checks.append(("버그6: 상대 날짜·예비일은 정상 인식(2건 이상)", len(yr["events"]) >= 2))
+
+    # 7) links 필드명 분리
+    lc = tools.call_tool("build_checklist", {"text": LINK_TEXT, "base_date": BASE})
+    lan = tools.call_tool("analyze_notice", {"text": LINK_TEXT, "base_date": BASE})
+    lpn = tools.call_tool("parse_notice", {"text": LINK_TEXT, "base_date": BASE})
+    checks.append(("버그7: build_checklist 신청 링크 = apply_links",
+                   bool(lc.get("apply_links")) and "links" not in lc))
+    checks.append(("버그7: analyze_notice 캘린더 링크 = calendar_links",
+                   bool(lan.get("calendar_links")) and "links" not in lan))
+    checks.append(("버그7: parse_notice 최상위에 links 없음",
+                   "links" not in lpn and bool(lpn["document"].get("links"))))
+
+    # 8) 중복 연산 제거
+    orig_export = tools._full_export
+    counter = {"n": 0}
+
+    def _spy(*a, **kw):
+        counter["n"] += 1
+        return orig_export(*a, **kw)
+
+    tools._full_export = _spy
+    try:
+        light = tools.call_tool("analyze_notice", {"text": s1_text, "base_date": BASE,
+                                                  "links": False, "kakao": False})
+        calls = counter["n"]
+    finally:
+        tools._full_export = orig_export
+    checks.append(("버그8: links·kakao 모두 false면 ICS/링크 계산을 하지 않음", calls == 0))
+    checks.append(("버그8: 그래도 파일 이름은 안내됨", bool(light.get("filename"))))
+
+    # 기능1) merge_notices
+    merge_texts = [s1_text, s4_text, s5_text]
+    m = tools.call_tool("merge_notices", {"notices": merge_texts, "base_date": BASE})
+    checks.append(("기능1: merge_notices 3건 통합 ok", m.get("ok") is True and m["notice_count"] == 3))
+    checks.append(("기능1: 문서별 요약 3건",
+                   len(m["documents"]) == 3 and [d["doc"] for d in m["documents"]] == [1, 2, 3]))
+    whens = [(e["when"][:16], e["doc"]) for e in m["events"]]
+    checks.append(("기능1: 일정이 시간순으로 정렬됨", whens == sorted(whens)))
+    docs_in_events = {e["doc"] for e in m["events"]}
+    checks.append(("기능1: 여러 문서의 일정이 한 목록에 섞임(2개 문서 이상)", len(docs_in_events) >= 2))
+    checks.append(("기능1: 긴급 할 일은 D-0~D-3만",
+                   bool(m["urgent"]) and all(u["d_day"] in ("D-DAY", "D-1", "D-2", "D-3") for u in m["urgent"])))
+    checks.append(("기능1: 문서별 준비물 포함",
+                   len(m["supplies"]) >= 2 and all(s.get("items") for s in m["supplies"])))
+    checks.append(("기능1: 구글 캘린더 링크 포함",
+                   bool(m["calendar_links"]) and m["calendar_links"][0]["url"].startswith("https://calendar.google.com/")))
+    checks.append(("기능1: 다음 일정(next) 요약 포함", bool(m.get("next")) and m["next"]["d_day"].startswith("D")))
+    checks.append(("기능1: merge 응답 2,000자 이내", len(json.dumps(m, ensure_ascii=False)) <= SIZE_LIMIT))
+    combo_sizes = []
+    for n in (2, 3, 4, 5):
+        texts = [s1_text, s4_text, s5_text, read(SAMPLES[1][1]), read(SAMPLES[2][1])][:n]
+        combo_sizes.append(len(json.dumps(
+            tools.call_tool("merge_notices", {"notices": texts, "base_date": BASE}), ensure_ascii=False)))
+    checks.append((f"기능1: merge_notices 2~5건 모두 2,000자 이내 ({', '.join(f'{n}건 {s:,}자' for n, s in zip((2, 3, 4, 5), combo_sizes))})",
+                   all(s <= SIZE_LIMIT for s in combo_sizes)))
+    runs = [tools.call_tool("merge_notices", {"notices": merge_texts, "base_date": BASE}) for _ in range(5)]
+    checks.append(("기능1: merge_notices 5회 재실행 지문 동일", len({r["fingerprint"] for r in runs}) == 1))
+    bad = [tools.call_tool("merge_notices", {"notices": arg, "base_date": BASE})
+           for arg in ([s1_text], [s1_text] * 6, "문자열", [s1_text, "짧음"])]
+    checks.append(("기능1: 1건·6건·문자열·짧은 원문은 invalid_input으로 거절",
+                   all(b.get("ok") is False and b["error"]["code"] == "invalid_input" for b in bad)))
+
+    # 기능2) 행사장·집결지 분리 추출 + diff
+    vs = tools.call_tool("parse_notice", {"text": VENUE_SPLIT_TEXT, "base_date": BASE})
+    checks.append(("기능2: 행사 장소와 집결 장소를 따로 추출",
+                   vs["document"]["venue"] == "수원시청 대강당" and vs["document"]["gathering"] == "수원역 3번 출구"))
+    checks.append(("기능2: analyze_notice 응답에도 집결지 포함",
+                   tools.call_tool("analyze_notice", {"text": VENUE_SPLIT_TEXT, "base_date": BASE})
+                   ["document"]["gathering"] == "수원역 3번 출구"))
+    same_line = tools.call_tool("parse_notice", {"text": s4_text, "base_date": BASE})
+    checks.append(("기능2: 한 줄 표기 '(집결: …)'도 행사장·집결지로 분리",
+                   same_line["document"]["venue"] == "수원 어린이생태체험관"
+                   and same_line["document"]["gathering"].startswith("어린이집 앞 주차장")))
+    dv2 = tools.call_tool("diff_notices", {"old_text": VENUE_SPLIT_TEXT, "new_text": VENUE_SPLIT_NEW, "base_date": BASE})
+    checks.append(("기능2: diff가 행사장 변경을 감지",
+                   (dv2["venue"]["changed"] or {}).get("after") == "수원컨벤션센터 컨벤션홀"))
+    checks.append(("기능2: diff가 집결지 변경을 따로 감지",
+                   (dv2["gathering"]["changed"] or {}).get("after") == "수원역 4번 출구"))
+    checks.append(("기능2: diff 요약·건수에 집결지 변경 포함",
+                   dv2["change_count"] == 2 and "집결 장소 변경" in dv2["summary"]))
+
+    # 보안 검수: 도구 설명·제목·스키마·INSTRUCTIONS에 명령형·호출 순서 표현 없음
+    banned = ("하세요", "하십시오", "하시오", "부르세요", "먼저", "이어서",
+              "호출하", "사용하", "권장", "선행", "순서", "우선")
+    tool_texts: list[str] = [srv.INSTRUCTIONS]
+    for tool in tools.TOOLS:
+        tool_texts += [tool["name"], tool["title"], tool["description"]]
+        tool_texts += _schema_texts(tool["inputSchema"])
+    hits = [t for t in tool_texts for bad_word in banned if bad_word in t]
+    checks.append(("보안: 도구 설명·제목·스키마·INSTRUCTIONS에 명령형·호출 순서 표현 없음", not hits))
+    checks.append((f"보안: 도구 {EXPECTED_TOOLS}종 이름 확인",
+                   [t["name"] for t in tools.TOOLS] == [
+                       "analyze_notice", "parse_notice", "extract_deadlines", "build_checklist",
+                       "export_ics_calendar", "diff_notices", "merge_notices"]))
+    checks.append(("버전: __version__ = 1.5.0", __version__ == "1.5.0"))
     return checks
 
 
@@ -814,7 +1085,12 @@ def main() -> int:
     v13_passed = sum(1 for _, ok in v13 if ok)
     all_ok &= v13_passed == len(v13)
 
+    v15 = v15_checks()
+    v15_passed = sum(1 for _, ok in v15 if ok)
+    all_ok &= v15_passed == len(v15)
+
     lines = lines[:6] + [
+        "",
         "## 요약",
         "",
         "| 시나리오 | 문서 | 지문 | 일정 | 마감 | 체크리스트 | 기대값 대조 | 5회 동일 |",
@@ -835,6 +1111,12 @@ def main() -> int:
         "| 검증 항목 | 결과 |",
         "| --- | --- |",
     ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v13] + [
+        "",
+        f"## v1.5 버그·구조 개선 8건 · 신규 기능 2건 검증 ({v15_passed}/{len(v15)})",
+        "",
+        "| 검증 항목 | 결과 |",
+        "| --- | --- |",
+    ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v15] + [
         "",
         "## 도구 응답 길이(에이전트에게 돌아가는 JSON, 글자 수)",
         "",

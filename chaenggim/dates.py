@@ -40,8 +40,10 @@ TIME_RE = re.compile(
 )
 
 BLOCK_NEXT = re.compile(
-    r"^\s*(?:배|%|％|명|개|건|억|천|호|쪽|[pP]\d|위|년|초|회|차|분|만|원|주|월)"
+    r"^\s*(?:배|%|％|명|건|억|천|호|쪽|[pP]\d|위|년|초|회|차|분|만|원|주|월)"
 )
+# '3개'처럼 숫자에 바로 붙은 '개'만 막는다('12/20 개학'의 개학은 일정이다).
+BLOCK_UNIT_DAE = re.compile(r"^개")
 # 번호 붙임 줄('10. 12월 보육료')처럼 숫자 뒤에 단위가 바로 붙는 경우는 날짜가 아니다.
 NO_SPACE_UNIT = ("월", "주", "년", "일", "차")
 WEEKDAY_AFTER = re.compile(r"\s*\(([월화수목금토일])\)")
@@ -117,7 +119,7 @@ def find_tokens(line: str, line_no: int, base: dt.date) -> list[dict]:
             mo, d, y = int(g["m4"]), int(g["d4"]), None
             explicit = False
 
-        if BLOCK_NEXT.match(line[m.end():]):
+        if BLOCK_NEXT.match(line[m.end():]) or BLOCK_UNIT_DAE.match(line[m.end():]):
             continue
         if line[m.end():m.end() + 1] in NO_SPACE_UNIT:
             continue
@@ -207,3 +209,20 @@ def d_day(base: dt.date, date_iso: str) -> dict:
     else:
         label = f"D+{abs(diff)}"
     return {"days": diff, "label": label, "urgent": 0 <= diff <= 3}
+
+
+def past_relative_note(base: dt.date, rows: list[tuple[str, str]]) -> str | None:
+    """상대 날짜('이번 주 금요일'·'당일' 등)가 기준일보다 과거로 계산된 경우의 안내 문구.
+
+    기준일이 토요일이면 '이번 주 금요일'은 이미 지난 날이 된다. 계산이 틀린 것은 아니지만
+    사용자가 다른 주를 뜻했을 수 있으므로 경고로 남겨 원문을 확인하게 한다.
+    """
+    past = [(label, date_iso) for label, date_iso in rows if date_iso and date_iso < base.isoformat()]
+    if not past:
+        return None
+    head = ", ".join(f"{label}({date_iso})" for label, date_iso in past[:3])
+    more = f" 외 {len(past) - 3}건" if len(past) > 3 else ""
+    return (
+        f"상대 날짜가 기준일({base.isoformat()})보다 앞선 과거로 계산되었습니다: {head}{more} — "
+        "'이번 주'가 이미 지난 날을 가리키는지 원문과 기준일을 확인해 주세요"
+    )

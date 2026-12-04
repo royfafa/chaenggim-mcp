@@ -173,7 +173,7 @@ def _filename(document: dict) -> str:
 
 
 def kakao_text(document: dict, base_date: str, ics_note: str | None = None) -> str:
-    """카톡에 바로 붙여넣는 요약. ics_note로 마지막 줄을 바꿔 '첨부 안 함' 응답과 어끇나지 않게 한다."""
+    """카톡에 바로 붙여넣는 요약. ics_note로 마지막 줄을 바꿔 '첨부 안 함' 응답과 어긋나지 않게 한다."""
     base = dt.date.fromisoformat(base_date)
     doc = document["document"]
     events = document["deadlines"]

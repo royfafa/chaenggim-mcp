@@ -90,6 +90,9 @@ PAY_KW = (
     "수익자부담경비", "수익자 부담경비", "수익자부담", "방과후수업료", "현장학습비", "체험학습비",
 )
 DRESS_KW = ("복장", "체육복", "교복")
+# 장소: 행사(모임) 장소와 집결 장소는 다른 곳일 수 있어 따로 잡는다.
+VENUE_HEAD_KW = ("장소", "행사장", "개최지", "답사지")
+GATHER_HEAD_KW = ("집결", "집합", "출발 장소", "탑승 장소", "모임 장소")
 # 납부 방식: 자동으로 빠져나가는지(스쿨뱅킹·CMS), 직접 넣는지(계좌이체·현금)
 PAY_AUTO_KW = ("스쿨뱅킹", "자동이체", "CMS", "출금", "자동 출금")
 PAY_MANUAL_KW = ("계좌이체", "무통장", "입금", "현금", "카드 결제")
@@ -302,7 +305,7 @@ def _label_after_date(line: str, start: int) -> str:
         if right == before:
             break
     cand = util.clean_label(right, 40)
-    if len(cand) < 3 or not util.has_korean(cand, 2):
+    if len(cand) < 2 or not util.has_korean(cand, 2):
         return ""
     if re.match(r"^[\d(\[{]", cand):
         return ""
@@ -459,7 +462,12 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
                 f"{ev['start']}은 {ev['weekday']}요일인데 문서에는 "
                 f"({ev['stated_weekday']})로 적혀 있습니다 — 원문 확인 필요"
             )
-    inferred = sum(1 for ev in unique if ev["assumptions"])
+    # 연도 추정 건수는 '연도 표기가 없어' 때문에 생긴 가정만 센다.
+    # (v1.3부터 assumptions에 상대 날짜·우천 순연 가정도 함께 들어간다.)
+    inferred = sum(
+        1 for ev in unique
+        if any("연도 표기가 없어" in a for a in ev["assumptions"])
+    )
     if inferred:
         warnings.append(f"연도 표기가 없는 일정 {inferred}건은 기준일 기준으로 연도를 추정했습니다")
     reserves = sum(1 for ev in unique if ev["reserve"])
@@ -468,6 +476,19 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
     no_time = sum(1 for ev in unique if ev["all_day"])
     if no_time:
         warnings.append(f"시간 표기가 없는 일정 {no_time}건은 종일 일정으로 처리했습니다")
+    past_rel = D.past_relative_note(
+        base,
+        [
+            (ev["label"], ev["start"])
+            for ev in unique
+            if any(
+                a.startswith("상대 날짜") or "당일" in a
+                for a in ev["assumptions"]
+            )
+        ],
+    )
+    if past_rel:
+        warnings.append(past_rel)
     if not unique:
         warnings.append("날짜로 인식된 일정이 없습니다 — 날짜 표기를 확인해 주세요")
     return unique, warnings
@@ -704,14 +725,56 @@ def extract_contacts(lines: list[str]) -> dict:
     return {"phones": phones, "emails": emails, "inquiry_lines": inquiry}
 
 
-def extract_venue(lines: list[str]) -> str:
+def extract_venue(lines: list[str]) -> dict:
+    """행사 장소와 집결 장소를 따로 잡는다.
+
+    - '견학 장소: A'와 '집결 장소: B'가 다른 줄에 있으면 둘 다
+    - '장소: A (집결: B 09:10)'처럼 한 줄에 있으면 괄호 안을 집결지로 나눈다
+    반환: {"event": 행사 장소, "gathering": 집결 장소, "text": 둘 중 하나(대표)}
+    """
+    event_place = ""
+    gathering = ""
     for raw in lines:
-        if "장소" in raw or "집결" in raw:
-            if ":" in raw:
-                v = util.clean_label(raw.split(":", 1)[1], 60)
-                if v:
-                    return v
-    return ""
+        if ":" not in raw and "：" not in raw:
+            continue
+        line = raw.replace("：", ":")
+        head, value = line.split(":", 1)
+        head_s = util.strip_marker(head)
+        value = value.strip()
+        if not value:
+            continue
+        if any(k in head_s for k in GATHER_HEAD_KW):
+            if not gathering:
+                gathering = _clean_place(re.split(r"[;。]", value)[0])
+            continue
+        if not any(k in head_s for k in VENUE_HEAD_KW):
+            continue
+        # 한 줄 안의 '(집결: ...)' 또는 '집결: ...'을 집결지로 떼어 낸다.
+        m = re.search(r"[(\[]\s*(?:집결|집합)[^)\]]*?[:：]\s*([^)\]]+)[)\]]", value)
+        if m:
+            if not gathering:
+                gathering = _clean_place(m.group(1))
+            value = value[:m.start()].strip()
+        m2 = re.search(r"(?:집결|집합)\s*[:：]\s*([^,;。]+)", value)
+        if m2:
+            if not gathering:
+                gathering = _clean_place(m2.group(1))
+            value = value[:m2.start()].strip()
+        cand = _clean_place(value)
+        if cand and not event_place:
+            event_place = cand
+    return {
+        "event": event_place,
+        "gathering": gathering,
+        "text": event_place or gathering,
+    }
+
+
+def _clean_place(value: str) -> str:
+    """장소 표기 정리 — 감싼 괄호·앞 불릿 기호를 걷어 낸다(시각 표기는 그대로 둔다)."""
+    v = util.clean_label(value, 60)
+    v = re.sub(r"^[\s(（\[\{]+|[\s)）\]\}]+$", "", v)
+    return v.strip(" ,·-")
 
 
 def extract_links(lines: list[str]) -> list[dict]:
@@ -743,6 +806,9 @@ def extract_accounts(lines: list[str]) -> list[dict]:
         for m in util.ACCOUNT_RE.finditer(raw):
             digits = re.sub(r"\D", "", m.group(1))
             if len(digits) < 9:  # 전화번호·날짜 같은 짧은 숫자열은 계좌가 아니다
+                continue
+            if not util.looks_like_account(m.group(1)):
+                # 02-123-4567 · 031-123-4567 · 1588-1234 같은 전화번호는 계좌가 아니다.
                 continue
             if not re.search(r"계좌|입금|은행|납부|송금|무통장", raw):
                 continue
@@ -797,7 +863,7 @@ def analyze(text: str, base_date: str, title_hint: str = "") -> dict:
     )
     contacts = extract_contacts(lines)
     costs, benefits = extract_money(lines)
-    venue = extract_venue(lines)
+    venue_info = extract_venue(lines)
     links = extract_links(lines)
     accounts = extract_accounts(lines)
 
@@ -833,7 +899,9 @@ def analyze(text: str, base_date: str, title_hint: str = "") -> dict:
             "title": title,
             "issuer": issuer,
             "audience": audience,
-            "venue": venue,
+            "venue": venue_info["event"],
+            "gathering": venue_info["gathering"],
+            "venues": venue_info,
             "links": links,
             "accounts": accounts,
             "summary": summary,
