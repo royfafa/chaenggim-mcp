@@ -1,0 +1,643 @@
+"""문서 해석: 유형·제목·발신·일정·준비물·서류·자격·주의·문의 추출.
+
+모든 판단은 규칙(정규식 + 키워드 + 문서 구조)이며, 같은 입력에는 같은 결과를 낸다.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import re
+
+from . import util
+from . import dates as D
+from .dates import DATE_RE, RANGE_GAP, SENTENCE_PUNCT
+
+KIND_ORDER = {
+    "application": 0,
+    "submission": 1,
+    "payment": 2,
+    "review": 3,
+    "result": 4,
+    "ceremony": 5,
+    "briefing": 6,
+    "event": 7,
+    "class": 8,
+    "opening": 9,
+    "other": 10,
+}
+
+KIND_LABEL = {
+    "application": "신청·접수",
+    "submission": "제출·마감",
+    "payment": "납부",
+    "review": "심사",
+    "result": "결과 발표",
+    "ceremony": "행사·시상식",
+    "briefing": "설명회",
+    "event": "행사",
+    "class": "수업",
+    "opening": "시작",
+    "other": "일정",
+}
+
+KIND_RULES = [
+    ("payment", ("참가비", "회비", "납부", "입금", "자부담")),
+    ("application", ("신청", "접수", "응모")),
+    ("submission", ("제출", "마감", "기한")),
+    ("result", ("발표", "합격", "선정 결과", "당선")),
+    ("review", ("심사", "평가", "심의")),
+    ("ceremony", ("시상식", "시상")),
+    ("briefing", ("설명회", "오리엔테이션", "간담회")),
+    ("event", ("현장학습", "행사", "체험", "견학", "소풍", "운동회", "축제", "개최")),
+    ("class", ("수업", "개강", "등원", "보강")),
+    ("opening", ("오픈", "개시", "착수", "시작", "시행")),
+]
+
+ALIAS_LABELS = {"일시", "날짜", "때", "기간", "일정", "행사 일시", "개최 일시", "개최일"}
+
+PREP_KW = ("준비물", "지참", "가져올", "준비해", "소지품", "챙길")
+DOC_KW = ("제출서류", "제출 서류", "구비서류", "구비 서류", "제출물", "첨부", "증빙")
+PAY_KW = ("참가비", "회비", "납부", "입금", "자부담")
+DRESS_KW = ("복장",)
+ITEM_FLAG_REQUIRED = ("필수", "반드시", "1부", "빠짐없이", "지참")
+CAUTION_KW = (
+    "주의", "유의", "불가", "제외", "실격", "취소", "미비", "허위",
+    "미제출", "어렵", "지연", "순연", "금지", "반드시",
+)
+ELIG_KW = ("대상", "자격", "누구나", "이상", "이하", "거주", "재학", "학부모", "원아")
+
+HEAD_BOX = tuple("□■▶【")
+BULLET_START = tuple(util.BULLET_CHARS)
+
+
+def _kind_of(label: str) -> str:
+    for kind, kws in KIND_RULES:
+        for kw in kws:
+            if kw in label:
+                return kind
+    return "other"
+
+
+def _cat_of_text(text: str) -> str | None:
+    for kw in PREP_KW:
+        if kw in text:
+            return "준비물"
+    for kw in DOC_KW:
+        if kw in text:
+            return "서류"
+    for kw in DRESS_KW:
+        if kw in text:
+            return "복장"
+    for kw in PAY_KW:
+        if kw in text:
+            return "납부"
+    return None
+
+
+def _is_heading(line: str) -> bool:
+    s = line.strip()
+    if not s:
+        return False
+    if s.startswith(HEAD_BOX):
+        return True
+    if re.match(r"^\d{1,2}\.\s*\S", s) and not DATE_RE.search(s):
+        return True
+    if s.endswith(":") and len(s) <= 30:
+        return True
+    return False
+
+
+def classify_doc_type(text: str) -> tuple[str, str]:
+    scores = {
+        "학부모 안내문": {
+            "가정통신문": 4, "학부모": 3, "유치원": 3, "원아": 3, "학급": 2,
+            "담임": 2, "현장학습": 3, "어린이집": 3, "초등학교": 3, "안내문": 2,
+        },
+        "공모전 요강": {
+            "공모": 4, "요강": 4, "응모": 3, "출품": 3, "심사": 2, "시상": 3,
+            "작품": 2, "주최": 2, "접수": 1,
+        },
+        "지원사업 공고": {
+            "지원사업": 5, "보조금": 4, "신청 자격": 4, "선정": 3, "자부담": 3,
+            "사업": 2, "공고": 2, "지원 금액": 3, "가구": 2,
+        },
+        "공동주택 관리공고": {
+            "입주민": 5, "관리사무소": 5, "아파트": 3, "동 대표": 3, "승강기": 2,
+            "소방": 1, "주차": 1,
+        },
+    }
+    best, best_score = "일반 안내문", 0
+    for name in ("학부모 안내문", "공모전 요강", "지원사업 공고", "공동주택 관리공고"):
+        score = sum(w for kw, w in scores[name].items() if kw in text)
+        if score > best_score:
+            best, best_score = name, score
+    return best, best
+
+
+DOC_TYPE_CODE = {
+    "학부모 안내문": "school_notice",
+    "공모전 요강": "contest",
+    "지원사업 공고": "grant",
+    "공동주택 관리공고": "apartment",
+    "일반 안내문": "general",
+}
+
+
+def pick_title(lines: list[str]) -> str:
+    best, best_score = "", -1
+    for raw in lines[:8]:
+        s = raw.strip()
+        if not s or util.EMAIL_RE.search(s):
+            continue
+        cand = util.strip_marker(s)
+        cand = re.sub(r"^\[[^\]]{0,24}\]\s*", "", cand).strip()
+        if len(cand) < 5:
+            continue
+        score = 0
+        if re.search(r"안내|공고|요강|모집|알림|통신문", cand):
+            score += 3
+        if 8 <= len(cand) <= 60:
+            score += 2
+        if cand.endswith("안내") or cand.endswith("공고") or cand.endswith("요강"):
+            score += 1
+        if score > best_score:
+            best, best_score = cand, score
+    return best or "제목 미확인 안내문"
+
+
+def pick_issuer(lines: list[str]) -> str:
+    for raw in lines:
+        m = re.search(
+            r"(?:주최|주관|발신|보낸곳|작성)\s*[:：]\s*([^\n]{2,40}?)"
+            r"(?=\s{2,}|\s*(?:주최|주관|문의|전화|팩스|$))",
+            raw,
+        )
+        if m:
+            cand = m.group(1).strip(" ,·/")
+            if len(cand) >= 2:
+                return cand
+    for raw in lines[:4]:
+        if "공고" in raw or "시에서는" in raw:
+            m = re.search(r"([○가-힣]{1,6}시)(?=\s|에서는|가\s|는\s)", raw)
+            if m:
+                return m.group(1)
+    for raw in lines[:4]:
+        m = re.search(
+            r"([○가-힣A-Za-z0-9·]{2,12}(?:시청|구청|군청|유치원|어린이집|초등학교|중학교|고등학교|"
+            r"재단|공단|문화원|센터|관리사무소|협회|진흥원))",
+            raw,
+        )
+        if m:
+            return m.group(1)
+    return ""
+
+
+def find_sections(lines: list[str]) -> list[dict]:
+    out = []
+    for i, raw in enumerate(lines):
+        s = raw.strip()
+        if not s or DATE_RE.search(s):
+            continue
+        if s.startswith(HEAD_BOX) or (re.match(r"^\d{1,2}\.\s*\S", s) and len(s) <= 30):
+            text = util.clean_label(s, 40)
+            if text and len(text) >= 2:
+                out.append({"line": i + 1, "heading": text})
+    return out
+
+
+def _label_from(title: str) -> str:
+    t = re.sub(r"\[[^\]]*\]", " ", title)
+    t = re.sub(r"(안내문|안내|공고문|공고|요강|모집)$", "", t.strip())
+    return util.clean_label(t, 36) or "본 행사"
+
+
+def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict], list[str]]:
+    warnings: list[str] = []
+    per_line: list[tuple[int, str, list[dict]]] = []
+    for i, raw in enumerate(lines):
+        toks = D.find_tokens(raw, i + 1, base)
+        if toks:
+            per_line.append((i, raw, toks))
+
+    events: list[dict] = []
+    prev_heading = ""
+    heading_by_line: dict[int, str] = {}
+    for i, raw in enumerate(lines):
+        s = raw.strip()
+        if s and not DATE_RE.search(s) and len(util.strip_marker(s)) <= 30:
+            prev_heading = util.strip_marker(s)
+        heading_by_line[i] = prev_heading
+
+    for line_idx, line, toks in per_line:
+        j = 0
+        while j < len(toks):
+            a = toks[j]
+            b = None
+            gap_text = ""
+            if j + 1 < len(toks):
+                gap_text = line[a["end"]:toks[j + 1]["start"]]
+                if (
+                    len(gap_text) <= 30
+                    and RANGE_GAP.search(gap_text)
+                    and not SENTENCE_PUNCT.search(gap_text)
+                ):
+                    b = toks[j + 1]
+
+            window_end = b["start"] if b else len(line)
+            seg = line[a["end"]:window_end]
+            ts = D.times_in(seg)
+            start_t = ts[0] if ts else None
+            end_t = ts[1] if (not b and len(ts) >= 2) else None
+            if b:
+                seg2 = line[b["end"]:]
+                ts2 = D.times_in(seg2)
+                end_t = ts2[0] if ts2 else None
+
+            left = util.clean_label(line[:a["start"]])
+            gap_words = util.clean_label(gap_text.replace("부터", " "), 30)
+            if (not left or len(left) <= 4) and util.has_korean(gap_words, 2):
+                left = gap_words
+            if not left:
+                heading_cand = util.clean_label(heading_by_line.get(line_idx, ""), 30)
+                if heading_cand and len(heading_cand) >= 2:
+                    left = heading_cand
+            if not left:
+                right = line[(b["end"] if b else a["end"]):]
+                right = re.split(r"[,，;。]", right)[0]
+                left = util.clean_label(right, 30)
+            if not left:
+                left = "일정"
+
+            if len(left) >= 6:
+                left = re.sub(r"([가-힣])(?:이|가|은|는|을|를)$", r"\1", left)
+
+            kind = _kind_of(left)
+            if left in ALIAS_LABELS:
+                left = _label_from(title)
+                kind = "event"
+
+            start_date = a["date"]
+            end_date = b["date"] if b else a["date"]
+            events.append(
+                {
+                    "label": left,
+                    "kind": kind,
+                    "kind_label": KIND_LABEL.get(kind, "일정"),
+                    "start": start_date,
+                    "end": end_date,
+                    "start_time": D.hhmm(start_t),
+                    "end_time": D.hhmm(end_t),
+                    "all_day": start_t is None,
+                    "weekday": D.weekday_of(dt.date.fromisoformat(start_date)),
+                    "stated_weekday": a["stated_weekday"],
+                    "is_deadline": kind in ("application", "submission", "payment")
+                    or "마감" in left,
+                    "source": {"line": a["line"], "quote": util.quote(line)},
+                    "assumptions": (
+                        ["연도 표기가 없어 기준일의 연도로 추정"] if not a["year_explicit"] else []
+                    ),
+                }
+            )
+            j += 2 if b else 1
+
+    # 중복 제거(같은 라벨·같은 시작) 후 고정 정렬
+    seen = set()
+    unique = []
+    for ev in events:
+        key = (ev["label"], ev["start"], ev["start_time"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(ev)
+    unique.sort(
+        key=lambda e: (
+            e["start"],
+            e["start_time"] or "99:99",
+            KIND_ORDER.get(e["kind"], 99),
+            e["label"],
+        )
+    )
+    for n, ev in enumerate(unique, start=1):
+        ev["id"] = f"E{n:02d}"
+
+    for ev in unique:
+        if ev["stated_weekday"] and ev["stated_weekday"] != ev["weekday"]:
+            warnings.append(
+                f"{ev['start']}은 {ev['weekday']}요일인데 문서에는 "
+                f"({ev['stated_weekday']})로 적혀 있습니다 — 원문 확인 필요"
+            )
+    inferred = sum(1 for ev in unique if ev["assumptions"])
+    if inferred:
+        warnings.append(f"연도 표기가 없는 일정 {inferred}건은 기준일 기준으로 연도를 추정했습니다")
+    no_time = sum(1 for ev in unique if ev["all_day"])
+    if no_time:
+        warnings.append(f"시간 표기가 없는 일정 {no_time}건은 종일 일정으로 처리했습니다")
+    if not unique:
+        warnings.append("날짜로 인식된 일정이 없습니다 — 날짜 표기를 확인해 주세요")
+    return unique, warnings
+
+
+def _split_values(value: str, keep_whole: bool = False) -> list[str]:
+    if keep_whole:
+        v = value.strip(" .。·")
+        return [re.sub(r"\s{2,}", " ", v)[:40]] if v else []
+    guarded = re.sub(r"(?<=\d),(?=\d{3})", "\x00", value)
+    parts = re.split(r"[,，、/]| 및 ", guarded)
+    out = []
+    for p in parts:
+        p = p.replace("\x00", ",").strip(" .。·")
+        p = re.sub(r"\s{2,}", " ", p)
+        if len(p) < 1:
+            continue
+        out.append(p[:40])
+    return out
+
+
+def extract_items(lines: list[str]) -> list[dict]:
+    items: list[dict] = []
+    section: str | None = None
+    for i, raw in enumerate(lines):
+        s = raw.strip()
+        if not s:
+            continue
+        cat_inline = None
+        head = s.split(":", 1)[0] if ":" in s else ""
+        if head:
+            cat_inline = _cat_of_text(util.strip_marker(head))
+        if cat_inline:
+            value = s.split(":", 1)[1]
+            if DATE_RE.search(value[:14]):
+                continue  # 마감·기간을 적은 줄은 항목이 아니라 일정이다
+            label_prefix = util.clean_label(head, 20)
+            for v in _split_values(value, keep_whole=(cat_inline == "납부")):
+                label = v
+                if cat_inline == "납부":
+                    label = label_prefix if v else label_prefix
+                items.append(
+                    {
+                        "label": label,
+                        "category": cat_inline,
+                        "required": any(k in s for k in ITEM_FLAG_REQUIRED),
+                        "amount": _amount_of(v) if cat_inline == "납부" else None,
+                        "source": {"line": i + 1, "quote": util.quote(raw)},
+                    }
+                )
+            continue
+        if _is_heading(s):
+            new_sec = _cat_of_text(util.strip_marker(s))
+            section = new_sec  # 항목 키워드가 없는 제목이면 구간 종료
+            continue
+        if section and s.startswith(BULLET_START) and not DATE_RE.search(s):
+            label = util.strip_marker(s)
+            if len(label) < 2:
+                continue
+            items.append(
+                {
+                    "label": util.clean_label(label, 40),
+                    "category": section,
+                    "required": any(k in s for k in ITEM_FLAG_REQUIRED),
+                    "amount": _amount_of(label) if section == "납부" else None,
+                    "source": {"line": i + 1, "quote": util.quote(raw)},
+                }
+            )
+    # 중복 제거
+    seen = set()
+    unique = []
+    for it in items:
+        key = (it["category"], re.sub(r"\s+", "", it["label"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(it)
+
+    for it in unique:
+        if it["category"] == "납부":
+            amount = it["amount"]
+            prefix = util.clean_label(it["source"]["quote"].split(":", 1)[0], 20)
+            it["label"] = f"{prefix} {amount:,}원" if amount else (prefix or it["label"])
+    return unique
+
+
+def _amount_of(text: str) -> int | None:
+    m = util.AMOUNT_RE.search(text)
+    if not m:
+        return None
+    return util.parse_amount(m.group(1), m.group(2))
+
+
+def extract_money(lines: list[str]) -> tuple[list[dict], list[dict]]:
+    costs, benefits = [], []
+    for i, raw in enumerate(lines):
+        for m in util.AMOUNT_RE.finditer(raw):
+            amount = util.parse_amount(m.group(1), m.group(2))
+            entry = {
+                "label": util.clean_label(raw.split(":", 1)[0], 24) if ":" in raw else "",
+                "amount": amount,
+                "source": {"line": i + 1, "quote": util.quote(raw)},
+            }
+            if re.search(r"상금|시상|지원\s*금액|지원금|장학|보조", raw):
+                benefits.append(entry)
+            elif re.search(r"참가비|회비|자부담|납부|비용|입금", raw):
+                costs.append(entry)
+    def _dedupe(rows):
+        seen, out = set(), []
+        for r in rows:
+            key = (r["amount"], r["source"]["line"])
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(r)
+        return out
+
+    return _dedupe(costs), _dedupe(benefits)
+
+
+def extract_by_section(lines: list[str], keywords: tuple[str, ...], max_len: int = 160) -> list[str]:
+    """제목(예: □ 유의사항) 아래 불릿 목록을 통째로 잡는다."""
+    out: list[str] = []
+    active = False
+    for raw in lines:
+        s = raw.strip()
+        if not s:
+            continue
+        if _is_heading(s):
+            active = any(k in s for k in keywords)
+            continue
+        if active and s.startswith(BULLET_START):
+            body = util.strip_marker(s)
+            if len(body) >= 4 and body not in out:
+                out.append(body[:max_len])
+    return out
+
+
+def extract_lines_by_keywords(lines: list[str], keywords: tuple[str, ...], max_len: int = 160) -> list[str]:
+    out = []
+    for raw in lines:
+        s = raw.strip()
+        if not s:
+            continue
+        body = util.strip_marker(s)
+        if len(body) < 8:
+            continue
+        if re.search(r"안녕|감사합니다|부탁드립니다|모집합니다|안내합니다|신청하십시오", body):
+            continue
+        if not any(k in body for k in keywords):
+            continue
+        if kind_is_heading_only(body, keywords):
+            continue
+        if "문의" in body:
+            continue
+        text = body[:max_len].strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def kind_is_heading_only(body: str, keywords: tuple[str, ...]) -> bool:
+    stripped = re.sub(r"\s+", "", body)
+    for kw in keywords:
+        if stripped in (kw + "사항", kw, kw + "안내"):
+            return True
+    return False
+
+
+def extract_contacts(lines: list[str]) -> dict:
+    phones, emails = [], []
+    inquiry = []
+    for raw in lines:
+        for p in util.PHONE_RE.findall(raw):
+            if p not in phones:
+                phones.append(p)
+        for e in util.EMAIL_RE.findall(raw):
+            if e not in emails:
+                emails.append(e)
+        if "문의" in raw and len(util.strip_marker(raw)) >= 4:
+            t = util.clean_label(raw, 80)
+            if t not in inquiry:
+                inquiry.append(t)
+    return {"phones": phones, "emails": emails, "inquiry_lines": inquiry}
+
+
+def extract_venue(lines: list[str]) -> str:
+    for raw in lines:
+        if "장소" in raw or "집결" in raw:
+            if ":" in raw:
+                v = util.clean_label(raw.split(":", 1)[1], 60)
+                if v:
+                    return v
+    return ""
+
+
+def _merge(a: list[str], b: list[str]) -> list[str]:
+    out = []
+    for x in a + b:
+        if x not in out:
+            out.append(x)
+    return out
+
+
+def analyze(text: str, base_date: str, title_hint: str = "") -> dict:
+    base = dt.date.fromisoformat(base_date)
+    lines = util.lines_of(text)
+    doc_type, doc_type_label = classify_doc_type(text)
+    title = title_hint or pick_title(lines)
+    issuer = pick_issuer(lines)
+    deadlines, warnings = build_events(lines, base, title)
+    items = extract_items(lines)
+    eligibility = _merge(
+        extract_lines_by_keywords(lines, ELIG_KW),
+        extract_by_section(lines, ("자격", "대상")),
+    )
+    cautions = _merge(
+        extract_lines_by_keywords(lines, CAUTION_KW),
+        extract_by_section(lines, ("주의", "유의")),
+    )
+    contacts = extract_contacts(lines)
+    costs, benefits = extract_money(lines)
+    venue = extract_venue(lines)
+
+    if not any(it["category"].startswith("서류") or it["category"] == "서류" for it in items):
+        warnings.append("제출서류 항목을 찾지 못했습니다 — 원문에 '제출서류·제출물' 표기가 있는지 확인해 주세요")
+    if doc_type not in ("공모전 요강", "지원사업 공고") and not any(
+        it["category"] in ("준비물", "복장") for it in items
+    ):
+        warnings.append("준비물 항목이 없습니다 — 준비물이 없는 문서일 수 있습니다")
+
+    audience = _audience(eligibility)
+
+    deadlines_kr = [e for e in deadlines if e["is_deadline"]]
+    next_deadline = deadlines_kr[0] if deadlines_kr else (deadlines[0] if deadlines else None)
+    summary = _summary(title, doc_type_label, audience, deadlines, items, next_deadline, base)
+
+    stats = {
+        "deadlines": len(deadlines),
+        "hard_deadlines": len(deadlines_kr),
+        "items": len(items),
+        "documents": sum(1 for i in items if i["category"] == "서류"),
+        "supplies": sum(1 for i in items if i["category"] in ("준비물", "복장")),
+        "payments": sum(1 for i in items if i["category"] == "납부"),
+        "eligibility": len(eligibility),
+        "cautions": len(cautions),
+    }
+
+    return {
+        "base_date": base.isoformat(),
+        "document": {
+            "doc_type": DOC_TYPE_CODE.get(doc_type_label, "general"),
+            "doc_type_label": doc_type_label,
+            "title": title,
+            "issuer": issuer,
+            "audience": audience,
+            "venue": venue,
+            "summary": summary,
+            "sections": find_sections(lines),
+            "char_count": len(text),
+            "line_count": len([l for l in lines if l.strip()]),
+        },
+        "deadlines": deadlines,
+        "items": items,
+        "eligibility": eligibility,
+        "cautions": cautions,
+        "contacts": contacts,
+        "costs": costs,
+        "benefits": benefits,
+        "warnings": warnings,
+        "stats": stats,
+    }
+
+
+def _audience(eligibility: list[str]) -> list[str]:
+    """대상 한 줄을 고른다. '대상: ...' 표기를 우선하고, 없으면 첫 자격 문장."""
+    for line in eligibility:
+        m = re.search(r"(?:대상|자격)\s*[:：]\s*(.{2,60})", line)
+        if m:
+            return [util.clean_label(m.group(1), 60)]
+    for line in eligibility:
+        cand = util.clean_label(line, 60)
+        if 4 <= len(cand) <= 60:
+            return [cand]
+    return []
+
+
+def _summary(title, doc_type_label, audience, deadlines, items, next_deadline, base) -> str:
+    parts = [f"{doc_type_label} 「{title}」"]
+    if audience:
+        parts.append(f"대상은 {audience[0]}입니다.")
+    parts.append(f"일정 {len(deadlines)}개, 챙길 항목 {len(items)}개를 찾았습니다.")
+    if next_deadline:
+        anchor = next_deadline["end"] if next_deadline["is_deadline"] else next_deadline["start"]
+        at = (
+            next_deadline["end_time"] or next_deadline["start_time"]
+            if next_deadline["is_deadline"]
+            else next_deadline["start_time"]
+        )
+        dd = D.d_day(base, anchor)
+        when = anchor[5:].replace("-", "/")
+        time_part = f" {at}" if at else ""
+        parts.append(
+            f"가장 가까운 마감은 {when}{time_part} "
+            f"{next_deadline['label']}({dd['label']})입니다."
+        )
+    else:
+        parts.append("날짜 일정은 찾지 못했습니다.")
+    return " ".join(parts)

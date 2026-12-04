@@ -1,0 +1,74 @@
+"""에이전트 계층: 사용자 문장을 받아 도구를 골라 실행하고 답변을 만든다.
+
+LLM 없이도 동작하는 결정적 라우터다. 빌더에서는 이 라우터를 모델의 도구 호출로
+대체하거나 그대로 두고 문장 다듬기만 모델에 맡길 수 있다.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+
+from . import tools
+from .render import reply_markdown
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SAMPLE_DIR = os.path.join(os.path.dirname(HERE), "samples")
+
+SAMPLES = [
+    ("1", "s1_유치원_가정통신문.txt", "유치원 가정통신문(현장학습)"),
+    ("2", "s2_공모전_요강.txt", "공모전 요강"),
+    ("3", "s3_지원사업_공고.txt", "지자체 지원사업 공고"),
+]
+
+GUIDE = (
+    "안내문·공고문 원문을 붙여넣어 주세요. 그러면 일정·마감 D-day·준비물·제출서류·주의사항을 "
+    "정리하고 캘린더 파일(.ics)까지 만들어 드립니다.\n\n"
+    "· 예시로 보기: `샘플1` (유치원 가정통신문), `샘플2` (공모전 요강), `샘플3` (지원사업 공고)\n"
+    "· 기준일을 바꾸려면: `기준일 2026-12-01` 처럼 함께 적어 주세요."
+)
+
+
+def load_sample(n: str) -> tuple[str, str]:
+    for key, fname, label in SAMPLES:
+        if key == n:
+            with open(os.path.join(SAMPLE_DIR, fname), encoding="utf-8") as f:
+                return f.read(), label
+    raise FileNotFoundError(n)
+
+
+def sample_menu() -> str:
+    lines = ["샘플 문서로 바로 확인해 볼 수 있어요."]
+    for key, _, label in SAMPLES:
+        lines.append(f"- `샘플{key}` — {label}")
+    return "\n".join(lines)
+
+
+def respond(text: str, base_date: str | None = None) -> dict:
+    raw = (text or "").strip()
+    if not raw:
+        return {"reply": GUIDE, "result": None}
+
+    m = re.fullmatch(r"(?:샘플\s*)?([123])\s*(?:번)?", raw)
+    if m:
+        body, label = load_sample(m.group(1))
+        result = tools.run_all({"text": body, "base_date": base_date, "title_hint": ""})
+        return {"reply": reply_markdown(result), "result": result, "sample": label}
+
+    if raw in ("샘플", "목록", "도움말", "help"):
+        return {"reply": sample_menu(), "result": None}
+
+    bm = re.search(r"기준일\s*(\d{4}-\d{2}-\d{2})", raw)
+    if bm:
+        base_date = bm.group(1)
+        raw = raw.replace(bm.group(0), " ").strip()
+
+    looks_like_notice = len(raw) >= 60 and bool(re.search(r"\d{1,2}\s*[.월/]\s*\d{1,2}", raw))
+    if not looks_like_notice:
+        return {"reply": GUIDE, "result": None}
+
+    result = tools.run_all({"text": raw, "base_date": base_date})
+    if not result.get("ok"):
+        err = result.get("error", {})
+        return {"reply": f"문서를 읽지 못했습니다: {err.get('message', '')}", "result": result}
+    return {"reply": reply_markdown(result), "result": result}

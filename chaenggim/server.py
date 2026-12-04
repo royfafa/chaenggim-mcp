@@ -1,0 +1,318 @@
+"""챙김 MCP 서버 — 배포용 (Streamable HTTP).
+
+- HTTP 모드: python -m chaenggim.server --http [--port 8000]  (PORT 환경변수 우선)
+- stdio 모드(로컬 Claude·MCP 클라이언트): python -m chaenggim.server
+
+엔드포인트
+- POST /mcp          : MCP Streamable HTTP (initialize · tools/list · tools/call · ping)
+                       Accept: text/event-stream 이면 SSE 한 건으로 응답, 그 외 JSON
+- GET  /mcp          : 서버→클라이언트 스트림 미지원 → 405 (MCP 규격 허용)
+- DELETE /mcp        : 세션 미사용 → 405
+- GET  /health       : 상태 확인(도구 목록 포함)
+- POST /api/analyze  : {text, base_date} → 도구 4종 묶음 실행(시연 화면용)
+- GET  /             : 로컬 시연 화면
+
+원칙: 무상태(stateless). 입력 원문을 저장하지 않고 로그에도 남기지 않는다.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from . import __version__
+from . import agent, tools
+
+SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18")
+LATEST_PROTOCOL = "2025-06-18"
+SERVER_INFO = {"name": "chaenggim", "title": "챙김 — 안내문 정리 MCP", "version": __version__}
+INSTRUCTIONS = (
+    "한국어 안내문·공고문 원문을 넣으면 일정·마감(D-day)·준비물·제출서류·납부를 정리합니다. "
+    "기준일(base_date, YYYY-MM-DD)을 반드시 넘기면 같은 문서는 몇 번을 실행해도 같은 결과(지문)가 나옵니다. "
+    "도구는 parse_notice → extract_deadlines → build_checklist → export_ics_calendar 순서로 이어 쓸 수 있습니다."
+)
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+
+# ---------------------------------------------------------------------------
+# JSON-RPC 처리
+# ---------------------------------------------------------------------------
+
+def _result(msg_id, result) -> dict:
+    return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+
+def _error(msg_id, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
+def handle_rpc(msg) -> dict | None:
+    """JSON-RPC 한 건 처리. 알림(notification)·응답(response)은 None."""
+    if not isinstance(msg, dict):
+        return _error(None, -32600, "Invalid Request")
+
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    # 응답(클라이언트가 보낸 result/error)은 처리할 것이 없다.
+    if method is None:
+        return None
+    if str(method).startswith("notifications/"):
+        return None
+
+    if method == "initialize":
+        asked = str(params.get("protocolVersion") or "")
+        version = asked if asked in SUPPORTED_PROTOCOLS else LATEST_PROTOCOL
+        return _result(msg_id, {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": SERVER_INFO,
+            "instructions": INSTRUCTIONS,
+        })
+
+    if method == "ping":
+        return _result(msg_id, {})
+
+    if method == "tools/list":
+        return _result(msg_id, {"tools": tools.TOOLS})
+
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            args = {}
+        result = tools.call_tool(str(name) if name else "", args)
+        return _result(msg_id, {
+            "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
+            "structuredContent": result,
+            "isError": not bool(result.get("ok", False)),
+        })
+
+    return _error(msg_id, -32601, f"Method not found: {method}")
+
+
+def handle_payload(payload):
+    """단건 또는 배치. (reply, is_notification) 반환."""
+    if isinstance(payload, list):
+        if not payload:
+            return None, True
+        replies = [r for r in (handle_rpc(m) for m in payload) if r is not None]
+        if not replies:
+            return None, True
+        return replies, False
+    reply = handle_rpc(payload)
+    return reply, reply is None
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Chaenggim/" + __version__
+    protocol_version = "HTTP/1.1"
+
+    # -- 공통 ---------------------------------------------------------------
+    def _cors(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Authorization")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, DELETE")
+        self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
+
+    def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self._cors()
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, code: int, obj) -> None:
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+    def _no_content(self, code: int = 202) -> None:
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self._cors()
+        self.end_headers()
+
+    def _accepts_sse_only(self) -> bool:
+        accept = (self.headers.get("Accept") or "").lower()
+        return "text/event-stream" in accept and "application/json" not in accept and "*/*" not in accept
+
+    def _reply_mcp(self, reply) -> None:
+        body = json.dumps(reply, ensure_ascii=False).encode("utf-8")
+        if self._accepts_sse_only():
+            frame = b"event: message\ndata: " + body + b"\n\n"
+            return self._send(200, frame, "text/event-stream; charset=utf-8", {"Cache-Control": "no-cache"})
+        return self._send(200, body, "application/json; charset=utf-8")
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        if not raw:
+            return None, False
+        try:
+            return json.loads(raw.decode("utf-8")), True
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None, False
+
+    def log_message(self, fmt, *args):  # 원문·헤더 값은 남기지 않는다
+        sys.stderr.write("[chaenggim] " + (fmt % args) + "\n")
+
+    # -- 메서드 -------------------------------------------------------------
+    def do_OPTIONS(self):  # noqa: N802
+        self._send(204, b"", "text/plain")
+
+    def do_GET(self):  # noqa: N802
+        path = urlparse(self.path).path
+        if path in ("/health", "/healthz"):
+            return self._json(200, {
+                "ok": True,
+                "service": "chaenggim",
+                "version": __version__,
+                "transport": "streamable-http",
+                "endpoint": "/mcp",
+                "tools": [t["name"] for t in tools.TOOLS],
+            })
+        if path == "/mcp":
+            # 서버가 먼저 보내는 SSE 스트림은 제공하지 않는다(규격상 405 허용).
+            return self._send(
+                405,
+                json.dumps({"jsonrpc": "2.0", "id": None,
+                            "error": {"code": -32000, "message": "SSE stream not offered. Use POST /mcp"}},
+                           ensure_ascii=False).encode("utf-8"),
+                "application/json; charset=utf-8",
+                {"Allow": "POST, DELETE"},
+            )
+        if path == "/api/samples":
+            return self._json(200, {"samples": [{"id": k, "label": l} for k, _, l in agent.SAMPLES]})
+        if path == "/api/sample":
+            qs = parse_qs(urlparse(self.path).query)
+            n = (qs.get("n") or ["1"])[0]
+            try:
+                body, label = agent.load_sample(n)
+            except FileNotFoundError:
+                return self._json(404, {"ok": False, "error": {"code": "not_found"}})
+            return self._json(200, {"ok": True, "id": n, "label": label, "text": body})
+        if path in ("/", "/index.html"):
+            fp = os.path.join(STATIC_DIR, "index.html")
+            if os.path.exists(fp):
+                with open(fp, "rb") as f:
+                    return self._send(200, f.read(), "text/html; charset=utf-8")
+            return self._send(200, b"<h1>chaenggim</h1>", "text/html; charset=utf-8")
+        return self._json(404, {"ok": False, "error": {"code": "not_found", "path": path}})
+
+    def do_DELETE(self):  # noqa: N802
+        if urlparse(self.path).path == "/mcp":
+            return self._send(
+                405,
+                json.dumps({"jsonrpc": "2.0", "id": None,
+                            "error": {"code": -32000, "message": "No session to delete (stateless server)"}},
+                           ensure_ascii=False).encode("utf-8"),
+                "application/json; charset=utf-8",
+                {"Allow": "POST"},
+            )
+        return self._json(404, {"ok": False, "error": {"code": "not_found"}})
+
+    def do_POST(self):  # noqa: N802
+        path = urlparse(self.path).path
+        payload, ok = self._read_json()
+
+        if path == "/mcp":
+            if not ok:
+                return self._json(400, {"jsonrpc": "2.0", "id": None,
+                                        "error": {"code": -32700, "message": "Parse error"}})
+            try:
+                reply, is_notification = handle_payload(payload)
+            except Exception as e:  # noqa: BLE001 — 어떤 경우에도 응답한다
+                return self._json(200, {"jsonrpc": "2.0", "id": None,
+                                        "error": {"code": -32603, "message": f"Internal error: {type(e).__name__}"}})
+            if is_notification or reply is None:
+                return self._no_content(202)
+            return self._reply_mcp(reply)
+
+        if payload is None:
+            return self._json(400, {"ok": False, "error": {"code": "bad_json"}})
+
+        if path == "/api/analyze":
+            text = payload.get("text") or ""
+            base_date = payload.get("base_date") or None
+            if payload.get("mode") == "chat":
+                out = agent.respond(text, base_date)
+                return self._json(200, {"ok": True, "reply": out["reply"], "result": out["result"]})
+            result = tools.run_all({"text": text, "base_date": base_date})
+            return self._json(200, result)
+
+        return self._json(404, {"ok": False, "error": {"code": "not_found", "path": path}})
+
+
+# ---------------------------------------------------------------------------
+# 실행
+# ---------------------------------------------------------------------------
+
+def serve_stdio() -> None:
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None,
+                                         "error": {"code": -32700, "message": "Parse error"}}) + "\n")
+            sys.stdout.flush()
+            continue
+        reply = handle_rpc(msg)
+        if reply is not None:
+            sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+
+def serve_http(port: int) -> None:
+    httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    httpd.daemon_threads = True
+
+    def _stop(signum, frame):  # noqa: ARG001
+        sys.stderr.write(f"[chaenggim] signal {signum} → shutdown\n")
+        try:
+            httpd.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _stop)
+        except (ValueError, OSError):
+            pass
+
+    sys.stderr.write(f"[chaenggim] listening on 0.0.0.0:{port} (MCP: POST /mcp · health: /health)\n")
+    sys.stderr.flush()
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="챙김 MCP 서버")
+    ap.add_argument("--http", action="store_true", help="HTTP(Streamable HTTP) 모드로 실행")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
+    args = ap.parse_args()
+    if args.http:
+        serve_http(args.port)
+    else:
+        serve_stdio()
+
+
+if __name__ == "__main__":
+    main()
