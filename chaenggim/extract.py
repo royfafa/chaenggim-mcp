@@ -41,33 +41,70 @@ KIND_LABEL = {
 }
 
 KIND_RULES = [
-    ("payment", ("참가비", "회비", "납부", "입금", "자부담")),
+    (
+        "payment",
+        (
+            "참가비", "회비", "납부", "입금", "자부담", "스쿨뱅킹", "자동이체",
+            "출금", "CMS", "보육료", "급식비", "수익자부담", "수익자 부담", "방과후수업료",
+        ),
+    ),
     ("application", ("신청", "접수", "응모")),
-    ("submission", ("제출", "마감", "기한")),
+    ("submission", ("제출", "마감", "기한", "회신", "동의서 제출")),
     ("result", ("발표", "합격", "선정 결과", "당선")),
     ("review", ("심사", "평가", "심의")),
-    ("ceremony", ("시상식", "시상")),
-    ("briefing", ("설명회", "오리엔테이션", "간담회")),
-    ("event", ("현장학습", "행사", "체험", "견학", "소풍", "운동회", "축제", "개최")),
-    ("class", ("수업", "개강", "등원", "보강")),
-    ("opening", ("오픈", "개시", "착수", "시작", "시행")),
+    ("ceremony", ("시상식", "시상", "입학식", "수료식", "졸업식")),
+    ("briefing", ("설명회", "오리엔테이션", "간담회", "학부모총회", "학부모회", "상담 주간")),
+    (
+        "event",
+        (
+            "현장학습", "현장체험학습", "교외체험학습", "체험학습", "수련회", "수학여행",
+            "행사", "체험", "견학", "소풍", "운동회", "축제", "발표회", "재량휴업", "개최",
+        ),
+    ),
+    ("class", ("수업", "개강", "등원", "하원", "등교", "하교", "방과후", "돌봄", "보강")),
+    ("opening", ("오픈", "개시", "착수", "시작", "시행", "개학")),
 ]
 
 ALIAS_LABELS = {"일시", "날짜", "때", "기간", "일정", "행사 일시", "개최 일시", "개최일"}
 
-PREP_KW = ("준비물", "지참", "가져올", "준비해", "소지품", "챙길")
-DOC_KW = ("제출서류", "제출 서류", "구비서류", "구비 서류", "제출물", "첨부", "증빙")
-PAY_KW = ("참가비", "회비", "납부", "입금", "자부담")
-DRESS_KW = ("복장",)
+PREP_KW = (
+    "준비물", "지참", "가져올", "준비해", "소지품", "챙길",
+    "학습준비물", "낮잠이불", "실내화", "물통", "체험학습 준비물",
+)
+DOC_KW = (
+    "제출서류", "제출 서류", "구비서류", "구비 서류", "제출물", "첨부", "증빙",
+    "회신서", "동의서", "신청서", "의뢰서", "조사서", "확인서",
+)
+PAY_KW = (
+    "참가비", "회비", "납부", "입금", "자부담",
+    "스쿨뱅킹", "자동이체", "CMS", "출금", "보육료", "급식비",
+    "수익자부담경비", "수익자 부담경비", "수익자부담", "방과후수업료", "현장학습비", "체험학습비",
+)
+DRESS_KW = ("복장", "체육복", "교복")
+# 납부 방식: 자동으로 빠져나가는지(스쿨뱅킹·CMS), 직접 넣는지(계좌이체·현금)
+PAY_AUTO_KW = ("스쿨뱅킹", "자동이체", "CMS", "출금", "자동 출금")
+PAY_MANUAL_KW = ("계좌이체", "무통장", "입금", "현금", "카드 결제")
 ITEM_FLAG_REQUIRED = ("필수", "반드시", "1부", "빠짐없이", "지참")
 CAUTION_KW = (
     "주의", "유의", "불가", "제외", "실격", "취소", "미비", "허위",
     "미제출", "어렵", "지연", "순연", "금지", "반드시",
 )
-ELIG_KW = ("대상", "자격", "누구나", "이상", "이하", "거주", "재학", "학부모", "원아")
+ELIG_KW = (
+    "대상", "자격", "누구나", "이상", "이하", "거주", "재학", "학부모", "원아",
+    "학생", "보호자", "학급",
+)
 
 HEAD_BOX = tuple("□■▶【")
 BULLET_START = tuple(util.BULLET_CHARS)
+
+SHORT_UNIT_RE = re.compile(
+    r"(?<![가-힣A-Za-z0-9])([가-힣A-Za-z0-9○·]{2,10}(?:초|중|고))"
+    r"(?=\s|$|[,.)\]]|에서는|에서|담임|교사)"
+)
+SHORT_UNIT_BLOCK = {
+    "공고", "광고", "보고", "비고", "참고", "최고", "예고", "신고", "중고", "안내",
+}
+SHORT_UNIT_BLOCK_SUFFIX = ("공고", "광고", "보고", "신고", "참고", "비고")
 
 
 def _kind_of(label: str) -> str:
@@ -110,8 +147,18 @@ def _is_heading(line: str) -> bool:
 def classify_doc_type(text: str) -> tuple[str, str]:
     scores = {
         "학부모 안내문": {
+            # 유치원·어린이집·초등학교 공통
             "가정통신문": 4, "학부모": 3, "유치원": 3, "원아": 3, "학급": 2,
             "담임": 2, "현장학습": 3, "어린이집": 3, "초등학교": 3, "안내문": 2,
+            # 어린이집 알림장(키즈노트 등)
+            "알림장": 4, "키즈노트": 4, "등원": 2, "하원": 2, "낮잠": 2,
+            "보육료": 2, "보육교사": 2, "반 원아": 2,
+            # 초등학교 가정통신문(e알리미·하이클래스 등)
+            "e알리미": 4, "알리미": 2, "하이클래스": 4, "학교": 1, "학생": 2,
+            "자녀": 2, "등교": 2, "하교": 2, "방과후": 2, "돌봄": 2, "돌봄교실": 3,
+            "스쿨뱅킹": 3, "수련회": 3, "수학여행": 3, "소풍": 3, "학부모총회": 3,
+            "수강신청": 2, "우유급식": 2, "급식": 1, "교외체험학습": 3,
+            "현장체험학습": 3, "체험학습": 2, "담임교사": 2, "교무실": 2, "회신서": 2,
         },
         "공모전 요강": {
             "공모": 4, "요강": 4, "응모": 3, "출품": 3, "심사": 2, "시상": 3,
@@ -189,6 +236,13 @@ def pick_issuer(lines: list[str]) -> str:
         )
         if m:
             return m.group(1)
+    # 줄임 표기(○○초·○○중·○○고)는 앞뒤 경계가 분명할 때만 기관명으로 본다.
+    for raw in lines[:4]:
+        for m in SHORT_UNIT_RE.finditer(raw):
+            cand = m.group(1)
+            if cand in SHORT_UNIT_BLOCK or cand.endswith(SHORT_UNIT_BLOCK_SUFFIX):
+                continue
+            return cand
     return ""
 
 
@@ -356,6 +410,9 @@ def _split_values(value: str, keep_whole: bool = False) -> list[str]:
 def extract_items(lines: list[str]) -> list[dict]:
     items: list[dict] = []
     section: str | None = None
+    joined = "\n".join(lines)
+    doc_auto = any(k in joined for k in PAY_AUTO_KW)
+    doc_manual = any(k in joined for k in PAY_MANUAL_KW)
     for i, raw in enumerate(lines):
         s = raw.strip()
         if not s:
@@ -379,6 +436,7 @@ def extract_items(lines: list[str]) -> list[dict]:
                         "category": cat_inline,
                         "required": any(k in s for k in ITEM_FLAG_REQUIRED),
                         "amount": _amount_of(v) if cat_inline == "납부" else None,
+                        "pay_method": _pay_method(s, doc_auto, doc_manual) if cat_inline == "납부" else None,
                         "source": {"line": i + 1, "quote": util.quote(raw)},
                     }
                 )
@@ -397,6 +455,7 @@ def extract_items(lines: list[str]) -> list[dict]:
                     "category": section,
                     "required": any(k in s for k in ITEM_FLAG_REQUIRED),
                     "amount": _amount_of(label) if section == "납부" else None,
+                    "pay_method": _pay_method(s, doc_auto, doc_manual) if section == "납부" else None,
                     "source": {"line": i + 1, "quote": util.quote(raw)},
                 }
             )
@@ -411,11 +470,26 @@ def extract_items(lines: list[str]) -> list[dict]:
         unique.append(it)
 
     for it in unique:
+        if it.get("pay_method") is None:
+            it.pop("pay_method", None)
         if it["category"] == "납부":
             amount = it["amount"]
             prefix = util.clean_label(it["source"]["quote"].split(":", 1)[0], 20)
             it["label"] = f"{prefix} {amount:,}원" if amount else (prefix or it["label"])
     return unique
+
+
+def _pay_method(text: str, doc_auto: bool, doc_manual: bool) -> str | None:
+    """납부 항목의 방식. 그 줄에 표기가 없으면 문서 전체에 한 가지 방식만 있을 때만 따른다."""
+    if any(k in text for k in PAY_AUTO_KW):
+        return "auto"
+    if any(k in text for k in PAY_MANUAL_KW):
+        return "manual"
+    if doc_auto and not doc_manual:
+        return "auto"
+    if doc_manual and not doc_auto:
+        return "manual"
+    return None
 
 
 def _amount_of(text: str) -> int | None:
@@ -437,7 +511,10 @@ def extract_money(lines: list[str]) -> tuple[list[dict], list[dict]]:
             }
             if re.search(r"상금|시상|지원\s*금액|지원금|장학|보조", raw):
                 benefits.append(entry)
-            elif re.search(r"참가비|회비|자부담|납부|비용|입금", raw):
+            elif re.search(
+                r"참가비|회비|자부담|납부|비용|입금|보육료|급식비|스쿨뱅킹|출금|수익자부담|체험학습비",
+                raw,
+            ):
                 costs.append(entry)
     def _dedupe(rows):
         seen, out = set(), []

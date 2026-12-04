@@ -33,8 +33,10 @@ TIME_RE = re.compile(
 )
 
 BLOCK_NEXT = re.compile(
-    r"^\s*(?:배|%|％|명|개|건|억|천|호|쪽|[pP]\d|위|년|초|회|차|분|만|원)"
+    r"^\s*(?:배|%|％|명|개|건|억|천|호|쪽|[pP]\d|위|년|초|회|차|분|만|원|주|월)"
 )
+# 번호 붙임 줄('10. 12월 보육료')처럼 숫자 뒤에 단위가 바로 붙는 경우는 날짜가 아니다.
+NO_SPACE_UNIT = ("월", "주", "년", "일", "차")
 WEEKDAY_AFTER = re.compile(r"\s*\(([월화수목금토일])\)")
 RANGE_GAP = re.compile(r"[~∼\-–—]|부터")
 SENTENCE_PUNCT = re.compile(r"[.;。]")
@@ -74,6 +76,8 @@ def find_tokens(line: str, line_no: int, base: dt.date) -> list[dict]:
             explicit = False
 
         if BLOCK_NEXT.match(line[m.end():]):
+            continue
+        if line[m.end():m.end() + 1] in NO_SPACE_UNIT:
             continue
         if y is None:
             y = base.year

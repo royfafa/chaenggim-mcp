@@ -12,8 +12,9 @@ import urllib.parse
 
 from . import util
 from . import dates as D
+from . import __version__
 
-PRODID = "-//Chaenggim//Notice to Plan MCP 1.0//KO"
+PRODID = f"-//Chaenggim//Notice to Plan MCP {__version__}//KO"
 TZID = "Asia/Seoul"
 
 
@@ -56,6 +57,16 @@ def _plus_hour(time_str: str) -> str:
     return base.strftime("%H:%M")
 
 
+def _span_end(ev: dict) -> str:
+    """일정의 마지막 날(YYYY-MM-DD). 같은 날 일정이면 시작일."""
+    end = ev.get("end") or ev["start"]
+    return end if end >= ev["start"] else ev["start"]
+
+
+def _day_after(date_iso: str) -> str:
+    return (dt.date.fromisoformat(date_iso) + dt.timedelta(days=1)).strftime("%Y%m%d")
+
+
 def _uid(fp: str, ev: dict) -> str:
     raw = f"{fp}|{ev['id']}|{ev['label']}|{ev['start']}|{ev['start_time']}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24] + "@chaenggim.mcp"
@@ -81,13 +92,15 @@ def build(document: dict, fingerprint: str, base_date: str, calendar_name: str =
             f"문서: {document['document']['title']}\n"
             f"지문: {fingerprint}"
         )
+        if _span_end(ev) != ev["start"]:
+            desc += f"\n기간: {ev['start']} ~ {_span_end(ev)}"
         lines.append("BEGIN:VEVENT")
         lines.append("UID:" + _uid(fingerprint, ev))
         lines.append("DTSTAMP:" + stamp)
         if ev["all_day"]:
             lines.append("DTSTART;VALUE=DATE:" + _dt_local(ev["start"], None))
-            nxt = dt.date.fromisoformat(ev["start"]) + dt.timedelta(days=1)
-            lines.append("DTEND;VALUE=DATE:" + nxt.strftime("%Y%m%d"))
+            # 여러 날에 걸친 기간 일정은 시작일 하루가 아니라 마지막 날까지 걸치게 담는다.
+            lines.append("DTEND;VALUE=DATE:" + _day_after(_span_end(ev)))
         else:
             lines.append(f"DTSTART;TZID={TZID}:" + _dt_local(ev["start"], ev["start_time"]))
             end_time = ev["end_time"] or _plus_hour(ev["start_time"])
@@ -108,11 +121,8 @@ def build(document: dict, fingerprint: str, base_date: str, calendar_name: str =
         lines.append("END:VEVENT")
 
         if ev["all_day"]:
-            dates_param = (
-                _dt_local(ev["start"], None)
-                + "/"
-                + (dt.date.fromisoformat(ev["start"]) + dt.timedelta(days=1)).strftime("%Y%m%d")
-            )
+            # 구글 캘린더의 dates는 (시작/끝배타) — 여러 날이면 마지막 날 +1일
+            dates_param = _dt_local(ev["start"], None) + "/" + _day_after(_span_end(ev))
         else:
             end_time = ev["end_time"] or _plus_hour(ev["start_time"])
             dates_param = _dt_local(ev["start"], ev["start_time"]) + "/" + _dt_local(

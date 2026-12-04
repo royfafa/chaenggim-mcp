@@ -1,4 +1,4 @@
-"""로컬 검증: 3개 시나리오 × (5회 재실행 일관성 · 기대값 대조 · ICS 바이트 동일) + MCP stdio 왕복.
+"""로컬 검증: 5개 시나리오 × (5회 재실행 일관성 · 기대값 대조 · ICS 바이트 동일) + MCP stdio 왕복.
 
 실행:  python run_tests.py
 결과:  out/report.md, out/{id}_summary.json, out/{id}.ics, out/{id}_kakao.txt
@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -29,6 +31,8 @@ SAMPLES = [
     ("s1", "s1_유치원_가정통신문.txt", "유치원 가정통신문(현장학습)"),
     ("s2", "s2_공모전_요강.txt", "공모전 요강"),
     ("s3", "s3_지원사업_공고.txt", "지자체 지원사업 공고"),
+    ("s4", "s4_어린이집_알림장.txt", "어린이집 알림장(키즈노트)"),
+    ("s5", "s5_초등학교_가정통신문.txt", "초등학교 가정통신문(e알리미)"),
 ]
 
 
@@ -47,6 +51,27 @@ def find_event(result, label_kw=None, date=None):
     return None
 
 
+def ics_span(result, label_kw):
+    """ICS에서 해당 일정의 (DTSTART, DTEND) 값을 꺼낸다(폴딩 해제)."""
+    ics = result["ics"].replace("\r\n ", "")
+    for block in ics.split("BEGIN:VEVENT")[1:]:
+        summ = re.search(r"SUMMARY:(.*)", block)
+        if not summ or label_kw not in summ.group(1):
+            continue
+        ds = re.search(r"DTSTART[^:]*:(\S+)", block)
+        de = re.search(r"DTEND[^:]*:(\S+)", block)
+        if ds and de:
+            return ds.group(1).strip(), de.group(1).strip()
+    return None, None
+
+
+def payment_note(result, label_kw=""):
+    for it in (result.get("checklist") or {}).get("items", []):
+        if it["category"] == "납부" and label_kw in it["label"]:
+            return it.get("note")
+    return None
+
+
 def checks_s1(r):
     ev = r["events"]
     return [
@@ -62,6 +87,7 @@ def checks_s1(r):
         ("체크리스트에 서류·납부·준비물 모두 포함", set(r["checklist"]["counts"].keys()) >= {"서류", "납부", "준비물"}),
         ("D-day: 12/2 = D-1", (find_event(r, date="2026-12-02") or {}).get("d_day") == "D-1"),
         ("각 줄 기간(~) 오인 없음(일정 4건)", len(ev) == 4),
+        ("계좌이체 납부 안내 = '입금 후 확인증 보관'", payment_note(r, "참가비") == "입금 후 확인증 보관"),
     ]
 
 
@@ -93,10 +119,69 @@ def checsk_s3(r):
         ("신청 자격 3건 이상", r["stats"]["eligibility"] >= 3),
         ("지원 금액 200만 원(혜택)", any(b["amount"] == 2000000 for b in r["benefits"])),
         ("납부 항목 없음(이 문서는 자부담만 언급)", r["stats"]["payments"] == 0),
+        ("기간 일정 캘린더: 12/07~12/18이 마지막 날까지 걸침", ics_span(r, "신청 기간") == ("20261207", "20261219")),
     ]
 
 
-CHECKERS = {"s1": checks_s1, "s2": checks_s2, "s3": checsk_s3}
+def checks_s4(r):
+    trip = find_event(r, date="2026-12-10")
+    return [
+        ("문서 유형 = 학부모 안내문", r["document"]["doc_type"] == "school_notice"),
+        ("제목에 '알림장' 포함", "알림장" in r["document"]["title"]),
+        ("발신처 = ○○어린이집", r["document"]["issuer"] == "○○어린이집"),
+        ("견학 12/10 09:30~14:00 (행사)",
+         bool(trip) and trip["kind"] == "event" and trip["start_time"] == "09:30" and trip["end_time"] == "14:00"),
+        ("제출 기한 12/8 16:00 (제출·마감)",
+         bool(find_event(r, date="2026-12-08")) and find_event(r, date="2026-12-08")["kind"] == "submission"
+         and find_event(r, date="2026-12-08")["start_time"] == "16:00"),
+        ("납부 12/5 10:00 (납부)",
+         bool(find_event(r, date="2026-12-05")) and find_event(r, date="2026-12-05")["kind"] == "payment"),
+        ("하원 변경 신청 12/11 18:00 (신청·접수)",
+         bool(find_event(r, date="2026-12-11")) and find_event(r, date="2026-12-11")["kind"] == "application"),
+        ("우천 순연 12/17 별도 일정", bool(find_event(r, date="2026-12-17"))),
+        ("제출서류 3건", r["stats"]["documents"] == 3),
+        ("준비물 5건·복장 2건",
+         sum(1 for i in r["items"] if i["category"] == "준비물") == 5
+         and sum(1 for i in r["items"] if i["category"] == "복장") == 2),
+        ("보육료 320,000원", any(c["amount"] == 320000 for c in r["costs"])),
+        ("자동이체 납부 안내 = '출금일 전 계좌 잔액 확인'", payment_note(r, "보육료") == "출금일 전 계좌 잔액 확인"),
+        ("'12월 2주차'를 날짜로 오인하지 않음(일정 5건)", len(r["events"]) == 5),
+        ("D-day: 12/8 = D-7", (find_event(r, date="2026-12-08") or {}).get("d_day") == "D-7"),
+    ]
+
+
+def checks_s5(r):
+    signup = find_event(r, label_kw="수강 신청")
+    term = find_event(r, label_kw="수업 기간")
+    trip = find_event(r, date="2026-12-16")
+    return [
+        ("문서 유형 = 학부모 안내문", r["document"]["doc_type"] == "school_notice"),
+        ("제목에 '방과후학교' 포함", "방과후학교" in r["document"]["title"]),
+        ("발신처 = ○○초등학교", r["document"]["issuer"] == "○○초등학교"),
+        ("방과후 수강신청 12/8 10:00~12/12 18:00 한 건",
+         bool(signup) and signup["start"] == "2026-12-08" and signup["end"] == "2026-12-12"
+         and signup["start_time"] == "10:00" and signup["end_time"] == "18:00" and signup["kind"] == "application"),
+        ("수업 기간 12/29~2027/01/22 (수업·해 넘김)",
+         bool(term) and term["start"] == "2026-12-29" and term["end"] == "2027-01-22" and term["kind"] == "class"),
+        ("현장체험학습 12/16 08:30~16:00",
+         bool(trip) and trip["start_time"] == "08:30" and trip["end_time"] == "16:00"),
+        ("제출 기한 12/11 17:00 (제출·마감)",
+         bool(find_event(r, date="2026-12-11")) and find_event(r, date="2026-12-11")["kind"] == "submission"),
+        ("스쿨뱅킹 출금 12/15 (납부)",
+         bool(find_event(r, date="2026-12-15")) and find_event(r, date="2026-12-15")["kind"] == "payment"),
+        ("제출서류 3건", r["stats"]["documents"] == 3),
+        ("준비물 5건·복장 2건",
+         sum(1 for i in r["items"] if i["category"] == "준비물") == 5
+         and sum(1 for i in r["items"] if i["category"] == "복장") == 2),
+        ("참가비 15,000원", any(c["amount"] == 15000 for c in r["costs"])),
+        ("스쿨뱅킹 납부 안내 = '출금일 전 계좌 잔액 확인'", payment_note(r, "참가비") == "출금일 전 계좌 잔액 확인"),
+        ("기간 일정 캘린더: 12/29~2027/01/22가 마지막 날까지 걸침",
+         ics_span(r, "수업 기간") == ("20261229", "20270123")),
+        ("일정 5건", len(r["events"]) == 5),
+    ]
+
+
+CHECKERS = {"s1": checks_s1, "s2": checks_s2, "s3": checsk_s3, "s4": checks_s4, "s5": checks_s5}
 
 
 def run_sample(sid: str, fname: str):

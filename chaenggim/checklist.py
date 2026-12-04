@@ -6,8 +6,12 @@ import datetime as dt
 
 from . import util
 from . import dates as D
+from .extract import PAY_AUTO_KW, PAY_MANUAL_KW
 
 CAT_ORDER = {"서류": 0, "납부": 1, "일정": 2, "준비물": 3, "복장": 4, "확인": 5}
+
+NOTE_PAY_AUTO = "출금일 전 계좌 잔액 확인"
+NOTE_PAY_MANUAL = "입금 후 확인증 보관"
 
 
 def _due_key(ev: dict) -> tuple[str, str]:
@@ -25,6 +29,17 @@ def _due_of(ev: dict | None) -> tuple[str | None, str | None]:
     if not ev:
         return None, None
     return ev["end"], ev["end_time"] or ev["start_time"]
+
+
+def _is_auto_pay(item: dict) -> bool:
+    """스쿨뱅킹·자동이체·CMS로 빠져나가는 납부인가."""
+    method = item.get("pay_method")
+    if method:
+        return method == "auto"
+    haystack = f"{item.get('label', '')} {(item.get('source') or {}).get('quote', '')}"
+    if any(k in haystack for k in PAY_MANUAL_KW):
+        return False
+    return any(k in haystack for k in PAY_AUTO_KW)
 
 
 def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
@@ -51,7 +66,7 @@ def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
             note = "제출 기한까지 원본/스캔본 준비"
         elif it["category"] == "납부":
             due = pay_due
-            note = "입금 후 확인증 보관"
+            note = NOTE_PAY_AUTO if _is_auto_pay(it) else NOTE_PAY_MANUAL
         elif it["category"] in ("준비물", "복장"):
             due = prep_due
             note = "행사 전날 미리 챙기기"
