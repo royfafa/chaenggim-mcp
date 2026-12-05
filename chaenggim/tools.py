@@ -222,6 +222,13 @@ def _coerce_event(row: dict) -> dict | None:
             if m:
                 stamp = m.group(1)
                 rec = {**rec, "until": f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:]}"}
+        if row.get("last") and not rec.get("last"):
+            # 경량 응답의 'last'(예: 2027-01-21(목))도 이어받는다(v1.9).
+            stamp = str(row["last"])[:10]
+            try:
+                rec = {**rec, "last": stamp, "last_weekday": D.weekday_of(dt.date.fromisoformat(stamp))}
+            except ValueError:
+                pass
         event["recurrence"] = rec
     return event
 
@@ -451,9 +458,32 @@ def _event_row(ev: dict) -> dict:
         row["rrule"] = ev["rrule"]
         rec = ev.get("recurrence") or {}
         row["repeat"] = rec.get("text") or "반복"
-        if rec.get("until"):
-            row["until"] = rec["until"]
+        row.update(_recurrence_fields(rec))
     return row
+
+
+def _recurrence_fields(rec: dict) -> dict:
+    """반복 일정의 종료일·마지막 실제 회차(각 도구 공통).
+
+    기간 표기 끝(until)과 마지막 회차(last)가 다르면, 종료일을 보고 요일을 착각하지 않게
+    until_note에 둘을 함께 적는다(v1.9).
+    """
+    out: dict = {}
+    until = rec.get("until")
+    if until:
+        out["until"] = until
+    last = rec.get("last")
+    if not last:
+        return out
+    try:
+        wd = rec.get("last_weekday") or D.weekday_of(dt.date.fromisoformat(last))
+        out["last"] = f"{last}({wd})"
+        if until and last != until:
+            uwd = D.weekday_of(dt.date.fromisoformat(until))
+            out["until_note"] = f"마지막 회차 {last}({wd}) · 기간 끝 {until}({uwd})"
+    except ValueError:
+        pass
+    return out
 
 
 def extract_deadlines(args: dict) -> dict:
@@ -476,8 +506,7 @@ def extract_deadlines(args: dict) -> dict:
             row["rrule"] = ev["rrule"]
             rec = ev.get("recurrence") or {}
             row["repeat"] = rec.get("text") or "반복"
-            if rec.get("until"):
-                row["until"] = rec["until"]
+            row.update(_recurrence_fields(rec))
         events.append(row)
     nxt = full["next"]
     body = {
@@ -672,9 +701,11 @@ def merge_notices(args: dict) -> dict:
             }
             if ev.get("rrule"):
                 row["rrule"] = ev["rrule"]
-                until = (ev.get("recurrence") or {}).get("until")
-                if until:
-                    row["until"] = until
+                fields = _recurrence_fields(ev.get("recurrence") or {})
+                if fields.get("until"):
+                    row["until"] = fields["until"]
+                if fields.get("last"):
+                    row["last"] = fields["last"]
             events.append(row)
         check = cl.build(a, base_date)
         groups: dict[tuple, list[dict]] = {}
@@ -744,7 +775,8 @@ def merge_notices(args: dict) -> dict:
             {"doc": e["doc"], "label": e["label"], "when": e["when"],
              "d_day": e["d_day"], **({"deadline": True} if e["deadline"] else {}),
              **({"rrule": e["rrule"]} if e.get("rrule") else {}),
-             **({"until": e["until"]} if e.get("until") else {})}
+             **({"until": e["until"]} if e.get("until") else {}),
+             **({"last": e["last"]} if e.get("last") else {})}
             for e in shown_events
         ],
         "supplies": supplies,
@@ -1263,7 +1295,8 @@ TOOLS = [
             "(예: 2026-12-08 10:00~2026-12-12 18:00). "
             "같은 줄의 '기간(~, 부터·까지)'은 하나의 일정으로 묶고, "
             "문서에 적힌 요일이 실제 요일과 다르면 경고를 남깁니다. "
-            "'하원 시간 변경'처럼 신청·제출 글자 없이 변경만 적힌 마감도 마감(deadline: true)으로 표시합니다."
+            "'하원 시간 변경'처럼 신청·제출 글자 없이 변경만 적힌 마감도 마감(deadline: true)으로 표시합니다. "
+            "반복 일정에는 종료일(until)과 실제 마지막 회차(last, until_note)를 함께 담습니다."
         ),
         "inputSchema": {
             "type": "object",

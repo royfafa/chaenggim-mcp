@@ -144,6 +144,11 @@ PAREN_NOTE_RE = re.compile(r"\([^()]*\)|\[[^\[\]]*\]|\{[^{}]*\}|（[^（）]*）
 CLAUSE_RE = re.compile(r"[^.;。]+")
 # '~까지'만 적힌 반복: 날짜 하나 뒤에 '까지'가 바로 오는 표기.
 UNTIL_TAIL_RE = re.compile(r"^\s*(?:까지|까지입니다|까지임|까지로)")
+# 문장 경계 — 한 줄에 여러 문장이 이어질 때 문장을 가르는 표기(v1.9).
+SENT_BOUNDARY = re.compile(r"[.;。]")
+# 문장형 마감의 일정 이름에서 걷어 낼 꼬리말('참가신청은' → '참가신청', '신청하세요' → '신청')
+PARTICLE_TAIL_RE = re.compile(r"(?:은|는|이|가|을|를|도|만|께|에는|에서)$")
+POLITE_TAIL_RE = re.compile(r"\s*(?:하세요|하십시오|하시오|해\s*주세요|해주세요|바랍니다|합니다|주세요)$")
 
 
 def find_recurrence(line: str) -> dict | None:
@@ -291,6 +296,11 @@ def _recur_label(segment: str) -> str:
     if not segment:
         return ""
     s = _without_paren_notes(segment)
+    # 한 줄에 문장이 이어지면 마지막 문장만 이름 후보로 본다(v1.9).
+    # ('참가신청은 12월 10일까지. 방과후 수업 매주 화·목 …' → '방과후 수업')
+    parts = SENT_BOUNDARY.split(s)
+    if len(parts) > 1:
+        s = parts[-1]
     s = REC_TIME_WORD_RE.sub(" ", s)
     s = REC_FILLER_RE.sub(" ", s)
     s = DATE_RE.sub(" ", s)
@@ -334,6 +344,39 @@ def _strip_recurrence_phrase(text: str) -> str:
     return recurrence_label(text[:rec["match"][0]] + " " + text[rec["match"][1]:])
 
 
+def recurrence_last(rec: dict, first: dt.date, until: dt.date | None) -> dt.date | None:
+    """반복 규칙의 마지막 실제 발생일(종료일까지 범위 안에서).
+
+    '12/29~1/22 매주 화·목'이면 기간 끝은 1/22(금)이지만 마지막 수업은 1/21(목)이다.
+    종료일을 그대로 마지막 회차로 말하면 요일을 착각하므로, 규칙을 그대로 따라 계산한다(v1.9).
+    """
+    if until is None or until < first:
+        return None
+    if rec["freq"] == "MONTHLY":
+        y, m = until.year, until.month
+        for _ in range(24):
+            try:
+                cand = dt.date(y, m, rec["by_month_day"])
+            except (ValueError, TypeError):
+                cand = None
+            if cand is not None and first <= cand <= until:
+                return cand
+            m, y = (12, y - 1) if m == 1 else (m - 1, y)
+        return None
+    wanted = {WD_INDEX[d] for d in rec["days"]}
+    interval = max(1, int(rec.get("interval") or 1))
+    week_anchor = first - dt.timedelta(days=first.weekday())  # 첫 발생일이 든 주의 월요일
+    day = until
+    for _ in range(60):
+        if day < first:
+            return None
+        week = (day - week_anchor).days // 7
+        if day.weekday() in wanted and week % interval == 0:
+            return day
+        day -= dt.timedelta(days=1)
+    return None
+
+
 def first_occurrence(rec: dict, base: dt.date) -> dt.date:
     """반복 규칙의 기준일 이후 첫 발생일(기준일 포함)."""
     if rec["freq"] == "MONTHLY":
@@ -371,6 +414,20 @@ def _kind_of(label: str) -> str:
             if kw in label:
                 return kind
     return "other"
+
+
+def _kind_from_tail(tail: str) -> tuple[str, str] | None:
+    """날짜 뒤 문장에서 마감·신청·제출 같은 행동을 읽는다('12월 10일까지 신청').
+
+    '봉사활동은 12월 10일까지 신청하세요'처럼 무엇을 하는지(행동)가 날짜 뒤에 오면
+    일정 이름만으로는 종류를 알 수 없다. 이때 뒤 문장의 행동을 종류로 본다(v1.9).
+    반환: (종류, 이름에 붙일 행동 말)
+    """
+    for kind, kws in KIND_RULES:
+        for kw in kws:
+            if kw in tail:
+                return kind, kw
+    return None
 
 
 def _cat_of_text(text: str) -> str | None:
@@ -673,6 +730,13 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
                 left = re.sub(r"([가-힣])(?:이|가|은|는|을|를)$", r"\1", left)
 
             kind = _kind_of(left)
+            if kind == "other":
+                # '봉사활동은 12월 10일까지 신청'처럼 행동이 날짜 뒤에 오면 그 행동으로 종류를 정한다.
+                tail_kind = _kind_from_tail(seg)
+                if tail_kind:
+                    kind, action = tail_kind
+                    bare = PARTICLE_TAIL_RE.sub("", left) if len(left) >= 4 else left
+                    left = util.clean_label(f"{bare} {action}", 40)
             if left in ALIAS_LABELS:
                 left = _label_from(title)
                 kind = "event"
@@ -745,6 +809,20 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
         start_t = ts[0] if ts else None
         end_t = ts[1] if len(ts) >= 2 else None
 
+        # 기간이 적힌 줄은 그 기간 밖에 문장이 더 이어질 수 있다(예: '… 필기도구. 참가신청은 12월 10일까지.').
+        # 마침표로 끊긴 다른 문장의 날짜는 반복·기간과 섞지 않고 따로 일정으로 만든다(v1.9).
+        if period:
+            events.extend(
+                _sentence_events(
+                    raw,
+                    i + 1,
+                    base,
+                    rec["match"],
+                    [(t["start"], t["end"]) for t in period],
+                    heading_by_line.get(i, ""),
+                )
+            )
+
         # 일정 이름 후보: 반복 표기 앞 글자 → 표기 뒤(기간·종료일 앞) 글자 → 기간·종료일 뒤 글자.
         label = ""
         for segment in (masked[:m_start], masked[m_end:mid_end], masked[tail_from:]):
@@ -756,6 +834,10 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
         if until_date:
             recurrence["until"] = until_date
             rrule = rrule_until(rec["rrule"], until_date, all_day=start_t is None)
+            last_day = recurrence_last(rec, occur, dt.date.fromisoformat(until_date))
+            if last_day is not None:
+                recurrence["last"] = last_day.isoformat()
+                recurrence["last_weekday"] = D.weekday_of(last_day)
         else:
             rrule = rec["rrule"]
         if not util.has_korean(label, 2):
@@ -795,6 +877,13 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
             warnings.append(
                 f"'{label}' 반복 종료일({until_date})이 첫 발생일({start_date})보다 앞서 "
                 "반복이 만들어지지 않습니다 — 원문 날짜를 확인해 주세요"
+            )
+        # 기간 끝과 실제 마지막 회차가 다르면(예: 1/22 금요일까지, 마지막 수업 1/21 목) 함께 알린다.
+        last_occ = recurrence.get("last")
+        if last_occ and last_occ != until_date:
+            warnings.append(
+                f"'{label}' 실제 마지막 회차는 {last_occ}({recurrence['last_weekday']})이고 "
+                f"기간 표기 끝({until_date}, {D.weekday_of(dt.date.fromisoformat(until_date))})과 다릅니다"
             )
 
     # 중복 제거(같은 라벨·같은 시작) 후 고정 정렬
@@ -861,6 +950,87 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
     return unique, warnings
 
 
+def _sentence_label(text: str) -> str:
+    """문장형 마감의 일정 이름. '참가신청은'·'신청하세요' → '참가신청'·'신청'."""
+    s = POLITE_TAIL_RE.sub("", (text or "").strip())
+    s = PARTICLE_TAIL_RE.sub("", s)
+    s = s.strip(" .,·")
+    if len(s) < 2 or not util.has_korean(s, 2):
+        return ""
+    return s
+
+
+def _sentence_events(line: str, line_no: int, base: dt.date, rec_span: tuple[int, int],
+                     period_spans: list[tuple[int, int]], heading: str) -> list[dict]:
+    """기간이 적힌 반복 줄에서, 마침표로 끊긴 다른 문장의 날짜를 따로 일정으로 만든다.
+
+    '방과후 수업 매주 화·목 14:00 (12/29~1/22), 준비물: 실내화, 필기도구.
+     참가신청은 12월 10일까지.' 한 줄에서
+    - 기간(12/29~1/22)·반복 표기와 같은 문장의 날짜는 그 반복의 일부로 보고 건너뛴다.
+    - 마침표 뒤 문장의 날짜(12/10)는 신청 마감 같은 별개 일정으로 잡는다.
+    문서가 한 줄로 붙여 들어와도 마감을 놓치지 않게 하기 위한 규칙이며, 문장 구분이 없으면 잡지 않는다.
+    """
+    toks = D.find_tokens(line, line_no, base)
+    if not toks:
+        return []
+    masked = _mask_spans(
+        line, [rec_span] + list(period_spans) + [(t["start"], t["end"]) for t in toks]
+    )
+    bounds: list[tuple[int, int]] = []
+    start = 0
+    for m in SENT_BOUNDARY.finditer(masked):
+        bounds.append((start, m.start()))
+        start = m.end()
+    bounds.append((start, len(masked)))
+
+    def seg_index(pos: int) -> int:
+        for k, (s, e) in enumerate(bounds):
+            if s <= pos < e:
+                return k
+        return len(bounds) - 1
+
+    skip = {seg_index(rec_span[0])} | {seg_index(s) for s, _ in period_spans}
+    out: list[dict] = []
+    for tok in toks:
+        k = seg_index(tok["start"])
+        if k in skip:
+            continue
+        seg_start, seg_end = bounds[k]
+        left = _sentence_label(util.clean_label(line[seg_start:tok["start"]], 40))
+        if not left:
+            # '12월 10일까지 신청하세요'처럼 날짜가 문장 앞에 오면 뒤 글자에서 이름을 잡는다.
+            left = _sentence_label(_label_after_date(line[:seg_end], tok["end"]))
+        if not left:
+            cand = util.clean_label(heading, 30)
+            left = cand if len(cand) >= 2 else "일정"
+        ts = D.times_in(line[tok["end"]:seg_end])
+        start_t = ts[0] if ts else None
+        kind = _kind_of(left)
+        reserve = _is_reserve(line)
+        if reserve:
+            kind = "reserve"
+        out.append(
+            {
+                "label": left,
+                "kind": kind,
+                "kind_label": KIND_LABEL.get(kind, "일정"),
+                "start": tok["date"],
+                "end": tok["date"],
+                "start_time": D.hhmm(start_t),
+                "end_time": D.hhmm(ts[1]) if len(ts) >= 2 else None,
+                "all_day": start_t is None,
+                "weekday": D.weekday_of(dt.date.fromisoformat(tok["date"])),
+                "stated_weekday": tok["stated_weekday"],
+                "reserve": reserve,
+                "is_deadline": kind in ("application", "change", "submission", "payment")
+                or "마감" in left,
+                "source": {"line": tok["line"], "quote": util.quote(line)},
+                "assumptions": _assumptions(tok, reserve),
+            }
+        )
+    return out
+
+
 def _assumptions(tok: dict, reserve: bool) -> list[str]:
     out: list[str] = []
     if not tok["year_explicit"]:
@@ -906,6 +1076,58 @@ def _item_row(label: str, category: str, line: str, line_no: int, *,
     return row
 
 
+def _inline_categories(s: str) -> list[tuple[str, str, str]]:
+    """줄에서 항목 종류 라벨('준비물:', '제출서류:' …)별 값을 모두 찾는다.
+
+    - '방과후 수업 매주 화·목 14:00 (12/29~1/22), 준비물: 실내화, 필기도구.'처럼
+      시각이 먼저 나와도 종류 키워드가 붙은 콜론을 고른다(v1.9).
+    - 한 줄에 여러 종류가 이어져도('… 준비물: 실내화. 제출서류: 동의서 1부.') 각각 따로 잡는다.
+    반환: [(종류, 라벨, 값)] — 종류를 찾지 못하면 빈 목록.
+    """
+    if ":" not in s:
+        return []
+    marks = list(re.finditer(r"[:：]", s))
+
+    def head_cat(pos: int, floor: int = 0) -> tuple[str | None, str]:
+        left = s[floor:pos]
+        cut = max(left.rfind(","), left.rfind("."), left.rfind(";"), left.rfind(")"))
+        seg = left[cut + 1:] if cut >= 0 else left
+        cat = _cat_of_text(util.strip_marker(seg))
+        if not cat and cut >= 0 and not seg.strip(" ()[]{}"):
+            # '제출서류(필수):'처럼 괄호 뒤에서 라벨이 끊겨 있으면 앞부분까지 본다.
+            cat = _cat_of_text(util.strip_marker(left))
+        return cat, seg.strip()
+
+    out: list[tuple[str, str, str]] = []
+    for k, m in enumerate(marks):
+        floor = marks[k - 1].end() if k else 0
+        cat, label = head_cat(m.start(), floor)
+        if not cat:
+            continue
+        end = len(s)
+        for nxt in marks[k + 1:]:
+            if head_cat(nxt.start(), m.end())[0]:
+                end = nxt.start()
+                break
+        out.append((cat, label, s[m.end():end]))
+    return out
+
+
+def _cut_sentence(value: str) -> str:
+    """'실내화, 필기도구. 참가신청은 12월 10일까지.' → '실내화, 필기도구.'
+
+    항목 목록 뒤에 다른 문장이 이어지면 그 문장을 항목으로 삼키지 않는다(v1.9).
+    숫자 사이의 마침표(1.5)는 문장 끝으로 보지 않는다.
+    """
+    for m in re.finditer(r"[.;。]", value):
+        prev = value[m.start() - 1] if m.start() else ""
+        nxt = value[m.start() + 1] if m.start() + 1 < len(value) else ""
+        if prev.isdigit() and nxt.isdigit():
+            continue
+        return value[: m.start()]
+    return value
+
+
 def extract_items(lines: list[str]) -> list[dict]:
     items: list[dict] = []
     section: str | None = None
@@ -916,27 +1138,25 @@ def extract_items(lines: list[str]) -> list[dict]:
         s = raw.strip()
         if not s:
             continue
-        cat_inline = None
-        head = s.split(":", 1)[0] if ":" in s else ""
-        if head:
-            cat_inline = _cat_of_text(util.strip_marker(head))
-        if cat_inline:
-            value = s.split(":", 1)[1]
-            if DATE_RE.search(value[:14]):
-                continue  # 마감·기간을 적은 줄은 항목이 아니라 일정이다
-            label_prefix = util.clean_label(head, 20)
-            for v in _split_values(value, keep_whole=(cat_inline == "납부")):
-                label = label_prefix if cat_inline == "납부" else v
-                items.append(
-                    _item_row(
-                        label,
-                        cat_inline,
-                        s,
-                        i + 1,
-                        amount=_amount_of(v) if cat_inline == "납부" else None,
-                        pay_method=_pay_method(s, doc_auto, doc_manual) if cat_inline == "납부" else None,
+        inline = _inline_categories(s)
+        if inline:
+            for cat_inline, head, raw_value in inline:
+                if DATE_RE.search(raw_value[:14]):
+                    continue  # 마감·기간을 적은 줄은 항목이 아니라 일정이다
+                value = _cut_sentence(raw_value)
+                label_prefix = util.clean_label(head, 20)
+                for v in _split_values(value, keep_whole=(cat_inline == "납부")):
+                    label = label_prefix if cat_inline == "납부" else v
+                    items.append(
+                        _item_row(
+                            label,
+                            cat_inline,
+                            s,
+                            i + 1,
+                            amount=_amount_of(v) if cat_inline == "납부" else None,
+                            pay_method=_pay_method(s, doc_auto, doc_manual) if cat_inline == "납부" else None,
+                        )
                     )
-                )
             continue
         if _is_heading(s):
             new_sec = _cat_of_text(util.strip_marker(s))

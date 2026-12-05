@@ -1129,6 +1129,33 @@ RECUR_ALLDAY_TEXT = """[안내] ○○초등학교 겨울방학 안내
 """
 
 
+# --- v1.9 검증용 문서 ----------------------------------------------------
+# 1) 한 줄로 붙여 들어온 안내문 — 반복 + 한 줄 준비물 + 문장형 참가신청 마감.
+ONE_LINE_TEXT = (
+    "[겨울방학 방과후 안내] 방과후 수업 매주 화·목 14:00 (12/29~1/22), "
+    "준비물: 실내화, 필기도구. 참가신청은 12월 10일까지."
+)
+
+# 2) 한 줄에 여러 문장·여러 종류가 이어지는 문서 — 준비물·서류·신청 마감을 각각.
+SENTENCE_MULTI_TEXT = (
+    "[안내] 방과후 수업 매주 화·목 14:00 (12/29~1/22). "
+    "준비물: 실내화, 필기도구. 제출서류: 참가 동의서 1부. 신청 마감: 12/10 18:00."
+)
+
+# 3) 반복 줄 뒤 문장에 날짜 없이 비용만 적힌 문서 — 없는 일정을 만들지 않아야 한다.
+ONE_LINE_NO_DATE_TEXT = "[안내] 방과후 수업 매주 화·목 14:00 (12/29~1/22). 수업료는 3만원입니다."
+
+# 4) 격주 반복에 기간(종료일)이 적힌 문서 — 마지막 회차는 격주 간격을 따라야 한다.
+BIWEEK_PERIOD_TEXT = "[안내] 격주 금요일 학부모 상담 (12/4~1/29)"
+
+# 5) '~까지 신청'처럼 행동이 날짜 뒤에 오는 문장형 마감.
+TAIL_ACTION_TEXT = """[안내] ○○초등학교 겨울방학 봉사활동
+
+봉사활동은 12월 10일까지 신청하세요.
+준비물: 실내화
+"""
+
+
 def _weekday_dates(start: str, end: str, weekdays: tuple[int, ...]) -> list[str]:
     """순수 달력 계산으로 해당 기간의 요일별 날짜를 센다(RRULE 전개 결과와 대조하기 위한 기준값)."""
     lo, hi = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
@@ -1432,7 +1459,143 @@ def v18_checks() -> list[tuple[str, bool]]:
     needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
     haystack = "".join(new_docs)
     checks.append(("v1.8-6: 새 테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
-    checks.append(("v1.8-6: __version__ = 1.8.0", __version__ == "1.8.0"))
+    checks.append(("v1.8-6: __version__ = 1.9.0(반복 일정 수정 유지)", __version__ == "1.9.0"))
+    return checks
+
+
+def v19_checks() -> list[tuple[str, bool]]:
+    """v1.9 — 한 줄 안내문의 문장형 마감·준비물 파싱 + 반복 마지막 실제 회차(last) 안내."""
+    checks: list[tuple[str, bool]] = []
+    try:
+        _expand_rrule("FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T145959Z", "2026-12-29", "14:00")
+        dateutil_ok = True
+    except Exception:  # noqa: BLE001 - 도구가 없으면 전개 대조만 건너뛴다
+        dateutil_ok = False
+    checks.append(("v1.9-0: RRULE 전개 검증 도구(python-dateutil) 사용 가능", dateutil_ok))
+
+    # 1) 한 줄로 붙여 들어온 문서 — 문장형 마감·한 줄 준비물
+    an = tools.call_tool("analyze_notice", {"text": ONE_LINE_TEXT, "base_date": BASE})
+    signup = find_event(an, "참가신청")
+    checks.append(("v1.9-1: '참가신청은 12월 10일까지'를 신청 마감 일정으로 인식",
+                   bool(signup) and signup["when"] == "2026-12-10" and signup["kind"] == "신청·접수"
+                   and signup.get("deadline") is True))
+    checks.append(("v1.9-1: 그 마감이 D-9로 계산됨(기준일 2026-12-01)",
+                   bool(signup) and signup.get("d_day") == "D-9"))
+    checks.append(("v1.9-1: 일정 2건·마감 1건 집계(반복 수업 1 + 신청 마감 1)",
+                   an["counts"]["events"] == 2 and an["counts"]["deadlines"] == 1))
+    checks.append(("v1.9-1: 요약이 가장 가까운 마감으로 참가신청 12/10을 밝힘",
+                   "12/10" in an["document"]["summary"] and "참가신청" in an["document"]["summary"]))
+    sup = next((r for r in an["todo"] if r["cat"] == "준비물"), None)
+    checks.append(("v1.9-1: 한 줄 '준비물: 실내화, 필기도구.'을 준비물 2개로 추출",
+                   an["counts"]["supplies"] == 2 and bool(sup) and sup["item"].startswith("준비물 2개: ")
+                   and "실내화" in sup["item"] and "필기도구" in sup["item"]))
+    cl = tools.call_tool("build_checklist", {"text": ONE_LINE_TEXT, "base_date": BASE})
+    by_name = {it["item"]: it for it in cl["items"]}
+    checks.append(("v1.9-1: 체크리스트에 실내화·필기도구가 각각 준비물로 담김",
+                   by_name.get("실내화", {}).get("cat") == "준비물"
+                   and by_name.get("필기도구", {}).get("cat") == "준비물"))
+    checks.append(("v1.9-1: '참가신청 마감 확인' 항목이 12/10 기한으로 담김",
+                   any(it["item"].startswith("참가신청") and it.get("due") == "12/10" for it in cl["items"])))
+    checks.append(("v1.9-1: 준비물 라벨에 뒷문장('참가신청은 12월 10일까지')이 섞이지 않음",
+                   all("신청" not in it["item"] and "12월" not in it["item"]
+                       for it in cl["items"] if it["cat"] == "준비물")))
+
+    # 2) 반복 일정은 그대로 + 마지막 실제 회차
+    cls = find_event(an, "방과후 수업")
+    checks.append(("v1.9-2: 반복 일정(매주 화·목 14:00 12/29~1/22)이 그대로 유지",
+                   bool(cls) and cls["when"] == "2026-12-29 14:00"
+                   and cls.get("rrule") == "FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T145959Z"
+                   and cls.get("repeat") == "매주 화·목"))
+    checks.append(("v1.9-2: 마지막 실제 회차 last = 2027-01-21(목)",
+                   bool(cls) and cls.get("last") == "2027-01-21(목)"))
+    checks.append(("v1.9-2: until_note에 마지막 회차·기간 끝을 함께 표시",
+                   bool(cls) and cls.get("until_note") == "마지막 회차 2027-01-21(목) · 기간 끝 2027-01-22(금)"))
+    checks.append(("v1.9-2: '마지막 회차가 기간 표기 끝과 다르다' 경고",
+                   any("실제 마지막 회차는 2027-01-21(목)" in w and "2027-01-22" in w
+                       for w in an.get("warnings") or [])))
+    if dateutil_ok and cls:
+        occ = _expand_rrule(cls["rrule"], "2026-12-29", "14:00")
+        last = occ[-1].date().isoformat() if occ else "없음"
+        checks.append((f"v1.9-2: RRULE 전개와 대조 — 마지막 {last}(계산값 2027-01-21 14:00)",
+                       bool(occ) and last == "2027-01-21" and occ[-1].strftime("%H:%M") == "14:00"))
+        checks.append(("v1.9-2: 전개에 기간 끝 2027-01-22(금) 일정은 없음",
+                       all(o.date().isoformat() != "2027-01-22" for o in occ)))
+    more = tools.call_tool("extract_deadlines", {"text": RECUR_MORNING_TEXT, "base_date": BASE})
+    m_ev = find_event(more, "수영")
+    checks.append(("v1.9-2: 기간 끝이 마지막 회차와 같은 때는 last=2027-01-22(금)·until_note 없음",
+                   bool(m_ev) and m_ev.get("last") == "2027-01-22(금)" and "until_note" not in m_ev))
+    ut = tools.call_tool("extract_deadlines", {"text": RECUR_UNTIL_ONLY_TEXT, "base_date": BASE})
+    u_ev = find_event(ut, "방과후 수업")
+    checks.append(("v1.9-2: '~까지'만 적힌 반복도 last=2027-01-21(목)",
+                   bool(u_ev) and u_ev.get("last") == "2027-01-21(목)"))
+    bi = tools.call_tool("extract_deadlines", {"text": BIWEEK_PERIOD_TEXT, "base_date": BASE})
+    b_ev = find_event(bi, "상담")
+    checks.append(("v1.9-2: 격주 반복(12/4~1/29)의 마지막 회차는 격주 간격 그대로 2027-01-29(금)",
+                   bool(b_ev) and b_ev.get("last") == "2027-01-29(금)"))
+    endless = tools.call_tool("extract_deadlines", {"text": RECURRENCE_TEXT, "base_date": BASE})
+    checks.append(("v1.9-2: 끝나는 날이 없는 반복에는 last를 만들지 않음",
+                   all("last" not in e for e in endless["events"] if e.get("rrule"))))
+    reuse = tools.call_tool("extract_deadlines", {"analysis": an, "base_date": BASE})
+    r_ev = next((e for e in reuse["events"] if e["label"] == "방과후 수업"), None)
+    checks.append(("v1.9-2: analysis로 이어받아도 last 유지",
+                   bool(r_ev) and r_ev.get("last") == "2027-01-21(목)"))
+
+    # 3) 한 줄에 여러 문장·여러 종류
+    multi = tools.call_tool("build_checklist", {"text": SENTENCE_MULTI_TEXT, "base_date": BASE})
+    names = {it["item"]: it["cat"] for it in multi["items"]}
+    checks.append(("v1.9-3: 한 줄에서 준비물·서류를 각각 추출",
+                   names.get("실내화") == "준비물" and names.get("참가 동의서 1부") == "서류"))
+    m_ex = tools.call_tool("extract_deadlines", {"text": SENTENCE_MULTI_TEXT, "base_date": BASE})
+    deadline = find_event(m_ex, "신청 마감")
+    checks.append(("v1.9-3: '신청 마감: 12/10 18:00'을 신청 마감(18:00)으로 인식",
+                   bool(deadline) and deadline["when"] == "2026-12-10 18:00"
+                   and deadline["kind"] == "신청·접수" and deadline.get("deadline") is True))
+    checks.append(("v1.9-3: 한 줄 문서에서 일정은 2건(반복 1 + 신청 마감 1)", m_ex["count"] == 2))
+    checks.append(("v1.9-3: 항목 라벨이 다른 문장을 삼키지 않음",
+                   all("12" not in k and "동의서" not in k and "신청" not in k
+                       for k, cat in names.items() if cat == "준비물")))
+
+    # 4) '~까지 신청' — 행동이 날짜 뒤에 와도 신청 마감으로 본다
+    tail = tools.call_tool("extract_deadlines", {"text": TAIL_ACTION_TEXT, "base_date": BASE})
+    t_ev = find_event(tail, "봉사활동")
+    checks.append(("v1.9-4: '봉사활동은 12월 10일까지 신청'을 신청 마감으로 인식",
+                   bool(t_ev) and t_ev["kind"] == "신청·접수" and t_ev.get("deadline") is True
+                   and t_ev["when"] == "2026-12-10"))
+    checks.append(("v1.9-4: 일정 이름이 '봉사활동 신청'(행동을 이름에 붙임)",
+                   bool(t_ev) and t_ev["label"] == "봉사활동 신청"))
+    t_cl = tools.call_tool("build_checklist", {"text": TAIL_ACTION_TEXT, "base_date": BASE})
+    checks.append(("v1.9-4: 체크리스트 신청 항목으로 12/10 기한이 붙음",
+                   any(it["cat"] == "신청" and it.get("due") == "12/10" for it in t_cl["items"])))
+
+    # 5) 날짜가 없는 뒷문장은 일정으로 만들지 않는다(오탑 방지)
+    none_ev = tools.call_tool("extract_deadlines", {"text": ONE_LINE_NO_DATE_TEXT, "base_date": BASE})
+    checks.append(("v1.9-5: 반복 줄 뒤 비용 문장은 일정으로 만들지 않음(1건)",
+                   none_ev["count"] == 1 and none_ev["events"][0].get("rrule")))
+
+    # 6) 응답 길이·회귀·버전
+    sizes = [len(json.dumps(tools.call_tool("analyze_notice", {"text": t, "base_date": BASE}),
+                            ensure_ascii=False))
+             for t in (ONE_LINE_TEXT, SENTENCE_MULTI_TEXT)]
+    checks.append((f"v1.9-5: 한 줄 문서 analyze_notice도 2,000자 이하(최대 {max(sizes):,}자)",
+                   all(v <= SIZE_LIMIT for v in sizes)))
+    fps = {sid: util.short_fp(tools.run_all({"text": read(fname), "base_date": BASE})["fingerprint"])
+           for sid, fname, _l in SAMPLES}
+    checks.append(("v1.9-5: 샘플 s1~s5 지문 그대로(반복·한 줄 표기 없는 문서는 결과 불변)",
+                   fps == {"s1": "de8f9815", "s2": "e75101bb", "s3": "1b6a549b",
+                           "s4": "1bc4ea0e", "s5": "00f09493"}))
+    banned = ("하세요", "하십시오", "하시오", "부르세요", "먼저", "이어서",
+              "호출하", "사용하", "권장", "선행", "순서", "우선")
+    texts = [srv.INSTRUCTIONS]
+    for tool in tools.TOOLS:
+        texts += [tool["name"], tool["title"], tool["description"]] + _schema_texts(tool["inputSchema"])
+    checks.append(("v1.9-5: INSTRUCTIONS·도구 설명에 명령형·호출 순서 표현 0건",
+                   not any(b in t for t in texts for b in banned)))
+    checks.append(("v1.9-5: INSTRUCTIONS에 마지막 회차(last) 서술 포함",
+                   "last" in srv.INSTRUCTIONS and "문장형 마감" in srv.INSTRUCTIONS))
+    needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
+    haystack = ONE_LINE_TEXT + SENTENCE_MULTI_TEXT + ONE_LINE_NO_DATE_TEXT + BIWEEK_PERIOD_TEXT + TAIL_ACTION_TEXT
+    checks.append(("v1.9-5: 새 테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
+    checks.append(("v1.9-5: __version__ = 1.9.0", __version__ == "1.9.0"))
     return checks
 
 
@@ -1804,6 +1967,10 @@ def main() -> int:
     v18_passed = sum(1 for _, ok in v18 if ok)
     all_ok &= v18_passed == len(v18)
 
+    v19 = v19_checks()
+    v19_passed = sum(1 for _, ok in v19 if ok)
+    all_ok &= v19_passed == len(v19)
+
     lines = lines[:6] + [
         "",
         "## 요약",
@@ -1850,6 +2017,12 @@ def main() -> int:
         "| 검증 항목 | 결과 |",
         "| --- | --- |",
     ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v18] + [
+        "",
+        f"## v1.9 한 줄 문서 문장형 마감·준비물 파싱 · 반복 마지막 회차(last) 검증 ({v19_passed}/{len(v19)})",
+        "",
+        "| 검증 항목 | 결과 |",
+        "| --- | --- |",
+    ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v19] + [
         "",
         "## 도구 응답 길이(에이전트에게 돌아가는 JSON, 글자 수)",
         "",
