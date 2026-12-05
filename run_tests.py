@@ -29,6 +29,18 @@ BASE = "2026-12-01"
 RUNS = 5
 OUT = os.path.join(HERE, "out")
 
+
+def _version_at_least(*parts: int) -> bool:
+    """현재 버전이 주어진 버전 이상인가.
+
+    과거 릴리스에서 넣은 '버전 확인' 항목이 이후 버전에서도 뜻을 잃지 않게 한다(v1.11).
+    """
+    try:
+        cur = tuple(int(x) for x in __version__.split("."))
+    except ValueError:
+        return False
+    return cur >= tuple(parts)
+
 SAMPLES = [
     ("s1", "s1_유치원_가정통신문.txt", "유치원 가정통신문(현장학습)"),
     ("s2", "s2_공모전_요강.txt", "공모전 요강"),
@@ -1185,6 +1197,29 @@ DEADLINE_NAMED_TEXT = """[안내] 방과후 강좌
 """
 
 
+# --- v1.11 검증용 문서 ----------------------------------------------------
+# 1) 글머리표 목록 아래에 마감만 적힌 줄 — 목록 항목('물통')이 아니라 문서 제목이 문맥이다.
+BULLET_CONTEXT_TEXT = """[겨울방학 방과후 안내]
+
+준비물
+- 실내화
+- 물통
+신청 마감: 12/10
+"""
+
+# 2) '마감'이 다른 단어 안에 든 신청 일정 — 체크리스트가 '마감 확인'을 잃지 않아야 한다.
+DEADLINE_WORD_TEXT = """[학급 안내] 교실 환경 개선
+
+교실 바닥 마감재 교체 신청: 12/10 18:00
+"""
+
+# 3) 한 줄 안내문 — 앞문장의 일정 이름을 뒷문장 '신청 마감'의 문맥으로 쓴다.
+SAME_LINE_CONTEXT_TEXT = "학부모 상담 격주 목요일 15:00 (12/3~1/28). 신청 마감: 12/2 17:00"
+
+# 4) 마감 한 줄만 적힌 안내문 — 짧아도 일정 1건으로 해석한다.
+SINGLE_LINE_TEXT = "신청 마감: 12/2 17:00"
+
+
 def _weekday_dates(start: str, end: str, weekdays: tuple[int, ...]) -> list[str]:
     """순수 달력 계산으로 해당 기간의 요일별 날짜를 센다(RRULE 전개 결과와 대조하기 위한 기준값)."""
     lo, hi = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
@@ -1488,7 +1523,7 @@ def v18_checks() -> list[tuple[str, bool]]:
     needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
     haystack = "".join(new_docs)
     checks.append(("v1.8-6: 새 테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
-    checks.append(("v1.8-6: __version__ = 1.10.0(반복 일정 수정 유지)", __version__ == "1.10.0"))
+    checks.append(("v1.8-6: __version__ 1.10.0 이상 유지(반복 일정 수정 유지)", _version_at_least(1, 10, 0)))
     return checks
 
 
@@ -1624,7 +1659,7 @@ def v19_checks() -> list[tuple[str, bool]]:
     needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
     haystack = ONE_LINE_TEXT + SENTENCE_MULTI_TEXT + ONE_LINE_NO_DATE_TEXT + BIWEEK_PERIOD_TEXT + TAIL_ACTION_TEXT
     checks.append(("v1.9-5: 새 테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
-    checks.append(("v1.9-5: __version__ = 1.10.0(버전 형식 유지)", __version__ == "1.10.0"))
+    checks.append(("v1.9-5: __version__ 1.10.0 이상 유지(버전 형식 유지)", _version_at_least(1, 10, 0)))
     return checks
 
 
@@ -1711,7 +1746,104 @@ def v110_checks() -> list[tuple[str, bool]]:
     needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
     haystack = DEADLINE_TITLE_TEXT + DEADLINE_SUBHEAD_TEXT + DEADLINE_NO_CONTEXT_TEXT + DEADLINE_NAMED_TEXT
     checks.append(("v1.10-6: 새 테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
-    checks.append(("v1.10-6: __version__ = 1.10.0", __version__ == "1.10.0"))
+    checks.append(("v1.10-6: __version__ 1.10.0 이상(마감 중복 제거 유지)", _version_at_least(1, 10, 0)))
+    return checks
+
+
+def v111_checks() -> list[tuple[str, bool]]:
+    """v1.11 — 경계사례 4건: 글머리표 문맥 오인식 · '마감재' 단어 · 같은 줄 앞문장 문맥 · 단독 한 줄 마감."""
+    checks: list[tuple[str, bool]] = []
+
+    # 1) 글머리표 목록은 문맥 후보에서 빼고 제목('겨울방학 방과후')을 쓴다
+    t1 = tools.call_tool("extract_deadlines", {"text": BULLET_CONTEXT_TEXT, "base_date": BASE})
+    ev1 = find_event(t1, "신청 마감")
+    checks.append(("v1.11-1: 목록 항목('물통')이 아니라 제목을 문맥으로 써 '겨울방학 방과후 신청 마감'",
+                   bool(ev1) and ev1["label"] == "겨울방학 방과후 신청 마감"))
+    checks.append(("v1.11-1: 목록 항목·소제목('물통'·'준비물'·'실내화')이 이름에 끼지 않음",
+                   bool(ev1) and not any(w in ev1["label"] for w in ("물통", "준비물", "실내화", "- "))))
+    checks.append(("v1.11-1: 날짜·종류·마감·D-day는 그대로(12/10 · 신청·접수 · D-9)",
+                   bool(ev1) and ev1["when"] == "2026-12-10" and ev1["kind"] == "신청·접수"
+                   and ev1.get("deadline") is True and ev1.get("d_day") == "D-9"))
+    checks.append(("v1.11-1: 일정은 1건(목록 줄을 일정으로 만들지 않음)", t1.get("count") == 1))
+    c1 = tools.call_tool("build_checklist", {"text": BULLET_CONTEXT_TEXT, "base_date": BASE})
+    checks.append(("v1.11-1: 체크리스트 = '겨울방학 방과후 신청 마감 확인'",
+                   "겨울방학 방과후 신청 마감 확인" in [it["item"] for it in c1["items"]]))
+    ics1 = tools.call_tool("export_ics_calendar", {"text": BULLET_CONTEXT_TEXT, "base_date": BASE, "ics": "compact"})
+    checks.append(("v1.11-1: 캘린더 일정 이름도 '겨울방학 방과후 신청 마감'",
+                   "SUMMARY:[챙김] 겨울방학 방과후 신청 마감" in ics1["ics"].replace("\r\n ", "")))
+
+    # 2) '마감재' 같은 단어에 걸려 '마감 확인'을 잃지 않는다
+    t2 = tools.call_tool("extract_deadlines", {"text": DEADLINE_WORD_TEXT, "base_date": BASE})
+    ev2 = find_event(t2, "마감재")
+    checks.append(("v1.11-2: 일정 이름은 '교실 바닥 마감재 교체 신청' 그대로",
+                   bool(ev2) and ev2["label"] == "교실 바닥 마감재 교체 신청"))
+    c2 = tools.call_tool("build_checklist", {"text": DEADLINE_WORD_TEXT, "base_date": BASE})
+    labels2 = [it["item"] for it in c2["items"]]
+    checks.append(("v1.11-2: 체크리스트 = '교실 바닥 마감재 교체 신청 마감 확인'('마감' 유지)",
+                   "교실 바닥 마감재 교체 신청 마감 확인" in labels2))
+    checks.append(("v1.11-2: 예전처럼 '교실 바닥 마감재 교체 신청 확인'으로 줄지 않음",
+                   "교실 바닥 마감재 교체 신청 확인" not in labels2))
+    checks.append(("v1.11-2: '마감 마감' 중복은 없음",
+                   not any("마감 마감" in l for l in labels2)))
+    named = tools.call_tool("build_checklist", {"text": DEADLINE_NAMED_TEXT, "base_date": BASE})
+    checks.append(("v1.11-2: 이름이 '…마감'으로 끝나면 그대로 '마감 확인'만(이중 없음)",
+                   "수강 신청 마감 확인" in [it["item"] for it in named["items"]]))
+
+    # 3) 같은 줄 앞문장의 일정 이름을 문맥으로 결합
+    t3 = tools.call_tool("extract_deadlines", {"text": SAME_LINE_CONTEXT_TEXT, "base_date": BASE})
+    ev3 = next((e for e in t3.get("events") or [] if e["label"] == "학부모 상담 신청 마감"), None)
+    checks.append(("v1.11-3: 앞문장 이름을 붙여 '학부모 상담 신청 마감'", bool(ev3)))
+    checks.append(("v1.11-3: 마감 시각·종류·D-day(12/2 17:00 · 신청·접수 · D-1)",
+                   bool(ev3) and ev3["when"] == "2026-12-02 17:00" and ev3["kind"] == "신청·접수"
+                   and ev3.get("deadline") is True and ev3.get("d_day") == "D-1"))
+    rep3 = next((e for e in t3.get("events") or [] if e["label"] == "학부모 상담"), None)
+    checks.append(("v1.11-3: 앞문장의 격주 상담 일정도 그대로(12/3 15:00 · 격주 목요일)",
+                   bool(rep3) and rep3["when"] == "2026-12-03 15:00" and rep3.get("repeat") == "격주 목요일"
+                   and rep3.get("rrule", "").endswith("UNTIL=20270128T145959Z")))
+    c3 = tools.call_tool("build_checklist", {"text": SAME_LINE_CONTEXT_TEXT, "base_date": BASE})
+    checks.append(("v1.11-3: 체크리스트 = '학부모 상담 신청 마감 확인'(12/02 17:00)",
+                   any(it["item"] == "학부모 상담 신청 마감 확인" and it.get("due") == "12/02 17:00"
+                       for it in c3["items"])))
+
+    # 4) 마감 한 줄만 있는 안내문도 일정 1건으로 해석
+    an4 = tools.call_tool("analyze_notice", {"text": SINGLE_LINE_TEXT, "base_date": BASE})
+    checks.append(("v1.11-4: 한 줄 '신청 마감: 12/2 17:00'을 ok=true로 해석(예전 invalid_input)",
+                   an4.get("ok") is True))
+    checks.append(("v1.11-4: 일정 1건·마감 1건으로 집계",
+                   an4.get("counts", {}).get("events") == 1 and an4["counts"].get("deadlines") == 1))
+    only = (an4.get("events") or [{}])[0]
+    checks.append(("v1.11-4: 일정 = '신청 마감' 2026-12-02 17:00 · 마감 · D-1",
+                   only.get("label") == "신청 마감" and only.get("when") == "2026-12-02 17:00"
+                   and only.get("deadline") is True and only.get("d_day") == "D-1"))
+    p4 = tools.call_tool("parse_notice", {"text": SINGLE_LINE_TEXT, "base_date": BASE})
+    checks.append(("v1.11-4: parse_notice·extract_deadlines도 같은 입력을 받아들임",
+                   p4.get("ok") is True and p4["stats"]["deadlines"] == 1
+                   and tools.call_tool("extract_deadlines", {"text": SINGLE_LINE_TEXT, "base_date": BASE}).get("count") == 1))
+    c4 = tools.call_tool("build_checklist", {"text": SINGLE_LINE_TEXT, "base_date": BASE})
+    checks.append(("v1.11-4: 체크리스트 = '신청 마감 확인'",
+                   "신청 마감 확인" in [it["item"] for it in c4["items"]]))
+    checks.append(("v1.11-4: 빈 원문·한두 글자는 여전히 invalid_input",
+                   tools.call_tool("analyze_notice", {"text": "  ", "base_date": BASE}).get("ok") is False
+                   and tools.call_tool("analyze_notice", {"text": "짧음", "base_date": BASE}).get("ok") is False))
+
+    # 5) 회귀 — 샘플 5종 지문 불변·응답 길이·버전
+    fps = {sid: util.short_fp(tools.run_all({"text": read(fname), "base_date": BASE})["fingerprint"])
+           for sid, fname, _l in SAMPLES}
+    checks.append(("v1.11-5: 샘플 s1~s5 지문 100% 불변(de8f9815·e75101bb·1b6a549b·1bc4ea0e·00f09493)",
+                   fps == {"s1": "de8f9815", "s2": "e75101bb", "s3": "1b6a549b",
+                           "s4": "1bc4ea0e", "s5": "00f09493"}))
+    sizes = [len(json.dumps(tools.call_tool("analyze_notice", {"text": t, "base_date": BASE}),
+                            ensure_ascii=False))
+             for t in (BULLET_CONTEXT_TEXT, DEADLINE_WORD_TEXT, SAME_LINE_CONTEXT_TEXT, SINGLE_LINE_TEXT)]
+    checks.append((f"v1.11-5: 새 문서 analyze_notice도 2,000자 이하(최대 {max(sizes):,}자)",
+                   all(v <= SIZE_LIMIT for v in sizes)))
+    runs = [tools.call_tool("analyze_notice", {"text": SAME_LINE_CONTEXT_TEXT, "base_date": BASE}) for _ in range(3)]
+    checks.append(("v1.11-5: 같은 입력 3회 재실행 지문 동일", len({r["fingerprint"] for r in runs}) == 1))
+    needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
+    haystack = BULLET_CONTEXT_TEXT + DEADLINE_WORD_TEXT + SAME_LINE_CONTEXT_TEXT + SINGLE_LINE_TEXT
+    checks.append(("v1.11-5: 새 테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
+    checks.append(("v1.11-6: __version__ = 1.11.0", __version__ == "1.11.0"))
+    checks.append(("v1.11-6: 버전 형식(숫자.숫자.숫자) 유지", re.fullmatch(r"\d+\.\d+\.\d+", __version__) is not None))
     return checks
 
 
@@ -2091,6 +2223,10 @@ def main() -> int:
     v110_passed = sum(1 for _, ok in v110 if ok)
     all_ok &= v110_passed == len(v110)
 
+    v111 = v111_checks()
+    v111_passed = sum(1 for _, ok in v111 if ok)
+    all_ok &= v111_passed == len(v111)
+
     lines = lines[:6] + [
         "",
         "## 요약",
@@ -2149,6 +2285,12 @@ def main() -> int:
         "| 검증 항목 | 결과 |",
         "| --- | --- |",
     ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v110] + [
+        "",
+        f"## v1.11 경계사례 4건(글머리표 문맥·'마감재'·같은 줄 앞문장·단독 한 줄 마감) 검증 ({v111_passed}/{len(v111)})",
+        "",
+        "| 검증 항목 | 결과 |",
+        "| --- | --- |",
+    ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v111] + [
         "",
         "## 도구 응답 길이(에이전트에게 돌아가는 JSON, 글자 수)",
         "",

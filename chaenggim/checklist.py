@@ -11,6 +11,7 @@ v1.3
 from __future__ import annotations
 
 import datetime as dt
+import re
 
 from . import util
 from . import dates as D
@@ -21,6 +22,9 @@ CAT_ORDER = {"서류": 0, "신청": 1, "납부": 2, "일정": 3, "준비물": 4,
 NOTE_PAY_AUTO = "출금일 전 계좌 잔액 확인"
 NOTE_PAY_MANUAL = "입금 후 확인증 보관"
 URGENT_DAYS = 3
+# 이름이 '…마감'·'…마감일'·'…마감 기한'으로 끝날 때만 이미 마감이라는 말이 있다고 본다(v1.11).
+# '교실 바닥 마감재 교체 신청'처럼 '마감'이 다른 단어에 들어간 경우까지 걸러 '마감'을 잃지 않게 한다.
+DEADLINE_TAIL_RE = re.compile(r"마감\s*(?:일|기한)?$")
 
 
 def _due_key(ev: dict) -> tuple[str, str]:
@@ -128,7 +132,7 @@ def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
         if ev["kind"] in ("application", "change"):
             # '방과후 수강 신청'·'하원 시간 변경'처럼 사용자가 직접 해야 하는 신청·변경 마감도 할 일로 세운다.
             # 이름에 이미 '마감'이 들어 있으면('신청 마감') '마감 마감 확인'이 되지 않게 '확인'만 붙인다(v1.10).
-            label = f"{ev['label']} 확인" if "마감" in ev["label"] else f"{ev['label']} 마감 확인"
+            label = f"{ev['label']} 확인" if DEADLINE_TAIL_RE.search(ev["label"]) else f"{ev['label']} 마감 확인"
             rows.append(
                 {
                     "label": label,

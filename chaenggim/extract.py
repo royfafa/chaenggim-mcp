@@ -83,6 +83,13 @@ GENERIC_DEADLINE_RE = re.compile(r"^(?:(신청|접수|제출|응모)\s*)?마감(
 CONTEXT_SUFFIX_RE = re.compile(r"\s*(?:안내문|안내|공고문|공고|알림장|요강|가정통신문|운영|계획)$")
 # 문장·설명 줄은 소제목으로 쓰지 않는다('…해 주세요.'·'…입니다.')
 CONTEXT_SENTENCE_RE = re.compile(r"(습니다|합니다|주세요|하세요|입니다|드립니다|바랍니다)[.。]?$")
+# 목록의 종류만 적은 소제목('준비물'·'유의사항'·'안내')은 무엇에 대한 마감인지 알려 주지 않으므로
+# 문맥으로 쓰지 않는다(v1.11). 예: 제목 → '준비물' → '- 물통' → '신청 마감: 12/10'
+CONTEXT_SECTION_RE = re.compile(
+    r"^(?:준비물|지참물|준비물 목록|제출서류|제출 서류|구비서류|구비 서류|유의사항|주의사항|"
+    r"안내사항|참고사항|알림사항|신청 방법|신청방법|접수 방법|접수방법|일정|장소|대상|복장|납부|"
+    r"문의|기타|안내|알림|참고)$"
+)
 # 기관 이름으로 시작하는 소제목은 기관을 걷어 내고 대상만 남긴다('○○초등학교 학부모 상담' → '학부모 상담').
 CONTEXT_ORG_RE = re.compile(
     r"^(?:[○가-힣A-Za-z]{2,10}(?:초등학교|중학교|고등학교|유치원|어린이집|시청|구청|군청|"
@@ -600,12 +607,19 @@ def _context_from_line(raw: str) -> str:
     날짜·번호·콜론이 있는 줄(항목 줄)과 설명 문장은 소제목으로 보지 않는다.
     '제목 미확인 안내문'처럼 제목을 찾지 못한 값도 문맥으로 쓰지 않는다.
     """
-    s = util.strip_marker((raw or "").strip())
+    raw_s = (raw or "").strip()
+    # 글머리표로 시작하는 줄('- 실내화'·'• 물통'·'· 준비물')은 목록 항목이다.
+    # 항목 이름은 무엇에 대한 마감인지 알려 주지 않으므로 문맥 후보에서 뺀다(v1.11).
+    if raw_s.startswith(BULLET_START):
+        return ""
+    s = util.strip_marker(raw_s)
     # '[학부모 상담 안내]'처럼 괄호 표시만 있는 줄은 괄호 속이 제목이다.
     bracket = re.fullmatch(r"\[([^\]]{2,24})\]", s)
     if bracket:
         s = bracket.group(1).strip()
     if not s or len(s) > 30 or DATE_RE.search(s) or re.search(r"[:：]", s):
+        return ""
+    if CONTEXT_SECTION_RE.match(s):
         return ""
     if re.search(r"\d", s) or CONTEXT_SENTENCE_RE.search(s):
         return ""
@@ -614,6 +628,25 @@ def _context_from_line(raw: str) -> str:
     s = CONTEXT_SUFFIX_RE.sub("", s.strip())
     s = util.clean_label(s, 24)
     return s if util.has_korean(s, 2) else ""
+
+
+def _prior_sentence_context(masked: str, bounds: list[tuple[int, int]], idx: int) -> str:
+    """같은 줄에서 이 문장 바로 앞 문장의 일정 이름을 문맥으로 잡는다(v1.11).
+
+    '학부모 상담 격주 목요일 15:00 (12/3~1/28). 신청 마감: 12/2 17:00' 한 줄에서
+    뒷문장의 '신청 마감'에 앞문장의 '학부모 상담'을 붙이기 위한 값이다.
+    날짜·반복 표기는 이미 가려 둔 문자열(masked)을 쓰고, 시각·괄호 부연은 걷어 낸다.
+    """
+    for k in range(idx - 1, -1, -1):
+        start, end = bounds[k]
+        seg = _without_paren_notes(masked[start:end])
+        seg = REC_TIME_WORD_RE.sub(" ", seg)
+        seg = REC_FILLER_RE.sub(" ", seg)
+        seg = util.clean_label(seg, 24)
+        if not util.has_korean(seg, 2) or GENERIC_DEADLINE_RE.match(seg):
+            continue
+        return seg
+    return ""
 
 
 def _context_name(lines: list[str], idx: int, title: str) -> str:
@@ -1068,6 +1101,11 @@ def _sentence_events(line: str, line_no: int, base: dt.date, rec_span: tuple[int
         if not left:
             # '12월 10일까지 신청하세요'처럼 날짜가 문장 앞에 오면 뒤 글자에서 이름을 잡는다.
             left = _sentence_label(_label_after_date(line[:seg_end], tok["end"]))
+        if left and GENERIC_DEADLINE_RE.match(left):
+            # 같은 줄 앞문장에 일정 이름이 있으면 그 이름을 문맥으로 붙인다(v1.11).
+            ctx = _prior_sentence_context(masked, bounds, k)
+            if ctx:
+                left = util.clean_label(_deadline_label(ctx, left), 36)
         if not left:
             cand = util.clean_label(heading, 30)
             left = cand if len(cand) >= 2 else "일정"

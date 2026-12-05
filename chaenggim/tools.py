@@ -28,6 +28,9 @@ from . import util
 DEFAULT_BASE_NOTE = "base_date를 넘기지 않아 서버 기준 오늘 날짜를 사용했습니다(재현성을 위해 base_date 명시 권장)"
 CHECK_LABEL_MAX = 50
 MAX_TOOL_CHARS = 2000
+# 원문 최소 길이. 다만 '신청 마감: 12/2 17:00'처럼 날짜가 든 한 줄 안내문은 더 짧아도 해석한다(v1.11).
+MIN_TEXT_LEN = 20
+MIN_TEXT_LEN_WITH_DATE = 5
 
 
 def _error(code: str, message: str, tool: str | None = None) -> dict:
@@ -42,6 +45,20 @@ def _base(args: dict) -> tuple[str, str]:
         except ValueError:
             raise ValueError("base_date는 YYYY-MM-DD 형식이어야 합니다")
     return dt.date.today().isoformat(), "default_today"
+
+
+def _text_ok(text) -> bool:
+    """원문으로 해석할 만한 입력인가.
+
+    빈 문자열·한두 글자 잡음은 원문이 아니다. 다만 날짜가 들어 있는 한 줄 안내문
+    ('신청 마감: 12/2 17:00')은 짧아도 일정이므로 받는다(v1.11).
+    """
+    if not isinstance(text, str):
+        return False
+    s = text.strip()
+    if len(s) >= MIN_TEXT_LEN:
+        return True
+    return len(s) >= MIN_TEXT_LEN_WITH_DATE and bool(re.search(r"\d", s))
 
 
 def _core(a: dict, base_date: str) -> dict:
@@ -93,7 +110,7 @@ def _run_analysis(args: dict) -> tuple[dict, str, str]:
         a = _normalize_analysis(raw_analysis, base_date)
         if a is not None:
             text = args.get("text")
-            has_text = isinstance(text, str) and len(text.strip()) >= 20
+            has_text = _text_ok(text)
             declared = _declared_item_count(raw_analysis)
             missing = declared is not None and declared > len(a["items"])
             if not a["deadlines"] and not a["items"]:
@@ -112,7 +129,7 @@ def _run_analysis(args: dict) -> tuple[dict, str, str]:
                 )
             return a, base_date, base_source
     text = args.get("text")
-    if not isinstance(text, str) or len(text.strip()) < 20:
+    if not _text_ok(text):
         raise ValueError("text(안내문 원문) 또는 앞 도구의 analysis 결과가 필요합니다")
     a = extract.analyze(text, base_date, str(args.get("title_hint") or ""))
     return a, base_date, base_source
