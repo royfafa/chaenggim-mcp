@@ -127,9 +127,11 @@ def build(document: dict, base_date: str, max_cautions: int = 4) -> dict:
     for ev in events:
         if ev["kind"] in ("application", "change"):
             # '방과후 수강 신청'·'하원 시간 변경'처럼 사용자가 직접 해야 하는 신청·변경 마감도 할 일로 세운다.
+            # 이름에 이미 '마감'이 들어 있으면('신청 마감') '마감 마감 확인'이 되지 않게 '확인'만 붙인다(v1.10).
+            label = f"{ev['label']} 확인" if "마감" in ev["label"] else f"{ev['label']} 마감 확인"
             rows.append(
                 {
-                    "label": f"{ev['label']} 마감 확인",
+                    "label": label,
                     "category": "신청",
                     "required": True,
                     "due": ev["end"],

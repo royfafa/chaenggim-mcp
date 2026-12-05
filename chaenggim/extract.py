@@ -76,6 +76,19 @@ KIND_RULES = [
 
 ALIAS_LABELS = {"일시", "날짜", "때", "기간", "일정", "행사 일시", "개최 일시", "개최일"}
 
+# 마감만 적힌 줄('신청 마감: 12/2 17:00')은 무엇에 대한 마감인지 문맥 이름을 붙인다(v1.10).
+# 대상을 이미 담은 이름('참가 신청 마감'·'수강 신청 마감')은 여기에 걸리지 않는다.
+GENERIC_DEADLINE_RE = re.compile(r"^(?:(신청|접수|제출|응모)\s*)?마감(?:일|기한)?$")
+# 문맥 이름에서 걷어 낼 꼬리말('…안내' → '…', '…알림장' → '…')
+CONTEXT_SUFFIX_RE = re.compile(r"\s*(?:안내문|안내|공고문|공고|알림장|요강|가정통신문|운영|계획)$")
+# 문장·설명 줄은 소제목으로 쓰지 않는다('…해 주세요.'·'…입니다.')
+CONTEXT_SENTENCE_RE = re.compile(r"(습니다|합니다|주세요|하세요|입니다|드립니다|바랍니다)[.。]?$")
+# 기관 이름으로 시작하는 소제목은 기관을 걷어 내고 대상만 남긴다('○○초등학교 학부모 상담' → '학부모 상담').
+CONTEXT_ORG_RE = re.compile(
+    r"^(?:[○가-힣A-Za-z]{2,10}(?:초등학교|중학교|고등학교|유치원|어린이집|시청|구청|군청|"
+    r"문화재단|재단|공단|문화원|센터|협회|진흥원))\s+"
+)
+
 PREP_KW = (
     "준비물", "지참", "가져올", "준비해", "소지품", "챙길",
     "학습준비물", "낮잠이불", "실내화", "물통", "체험학습 준비물",
@@ -581,6 +594,59 @@ def _label_from(title: str) -> str:
     return util.clean_label(t, 36) or "본 행사"
 
 
+def _context_from_line(raw: str) -> str:
+    """소제목·제목 줄에서 마감 이름에 붙일 문맥만 남긴다(없으면 빈 문자열).
+
+    날짜·번호·콜론이 있는 줄(항목 줄)과 설명 문장은 소제목으로 보지 않는다.
+    '제목 미확인 안내문'처럼 제목을 찾지 못한 값도 문맥으로 쓰지 않는다.
+    """
+    s = util.strip_marker((raw or "").strip())
+    # '[학부모 상담 안내]'처럼 괄호 표시만 있는 줄은 괄호 속이 제목이다.
+    bracket = re.fullmatch(r"\[([^\]]{2,24})\]", s)
+    if bracket:
+        s = bracket.group(1).strip()
+    if not s or len(s) > 30 or DATE_RE.search(s) or re.search(r"[:：]", s):
+        return ""
+    if re.search(r"\d", s) or CONTEXT_SENTENCE_RE.search(s):
+        return ""
+    s = re.sub(r"\[[^\]]{0,24}\]|\([^)]{0,24}\)", " ", s)
+    s = CONTEXT_ORG_RE.sub("", s.strip())
+    s = CONTEXT_SUFFIX_RE.sub("", s.strip())
+    s = util.clean_label(s, 24)
+    return s if util.has_korean(s, 2) else ""
+
+
+def _context_name(lines: list[str], idx: int, title: str) -> str:
+    """'신청 마감'처럼 대상이 빠진 이름에 붙일 문맥 — 가까운 소제목, 없으면 문서 제목."""
+    for j in range(idx - 1, -1, -1):
+        cand = _context_from_line(lines[j])
+        if cand:
+            return cand
+    return _context_from_line(title)
+
+
+def _deadline_label(context: str, generic: str) -> str:
+    """문맥 + '신청 마감'을 겹치지 않게 잇는다('학부모 상담' + '신청 마감' → '학부모 상담 신청 마감')."""
+    m = GENERIC_DEADLINE_RE.match(generic)
+    action = (m.group(1) or "").strip() if m else ""
+    if not action:
+        return f"{context} 마감"
+    if action in context:
+        # 소제목에 이미 '신청'이 있으면('방과후학교 수강 신청') 행동을 한 번만 쓴다.
+        return f"{context} 마감"
+    return f"{context} {action} 마감"
+
+
+def _with_context(left: str, lines: list[str], idx: int, title: str = "") -> str:
+    """마감만 적힌 이름이면 문맥을 붙여 무엇을 신청·제출하는지 남긴다(문맥이 없으면 그대로)."""
+    if not GENERIC_DEADLINE_RE.match(left):
+        return left
+    context = _context_name(lines, idx, title) if lines else _context_from_line(title)
+    if not context or context.endswith("마감"):
+        return left
+    return util.clean_label(_deadline_label(context, left), 36)
+
+
 def _label_after_date(line: str, start: int) -> str:
     """날짜가 줄 앞에 올 때, 그 줄의 나머지 텍스트에서 일정명을 잡는다.
 
@@ -728,6 +794,8 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
 
             if len(left) >= 6:
                 left = re.sub(r"([가-힣])(?:이|가|은|는|을|를)$", r"\1", left)
+            # '신청 마감: 12/2 17:00'처럼 라벨만 적힌 줄은 윗줄 제목·문서 제목으로 대상을 밝힌다(v1.10).
+            left = _with_context(left, lines, line_idx, title)
 
             kind = _kind_of(left)
             if kind == "other":
@@ -1003,6 +1071,8 @@ def _sentence_events(line: str, line_no: int, base: dt.date, rec_span: tuple[int
         if not left:
             cand = util.clean_label(heading, 30)
             left = cand if len(cand) >= 2 else "일정"
+        if heading:
+            left = _with_context(left, [heading], 1)
         ts = D.times_in(line[tok["end"]:seg_end])
         start_t = ts[0] if ts else None
         kind = _kind_of(left)

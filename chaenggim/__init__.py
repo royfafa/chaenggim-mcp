@@ -4,6 +4,6 @@
 모든 결과를 입력(문서 + base_date)만으로 재현한다.
 """
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 SERVICE_NAME = "챙김"
 SERVICE_TAGLINE = "안내문 한 장이면, 챙길 것까지"

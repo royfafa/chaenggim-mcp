@@ -1156,6 +1156,35 @@ TAIL_ACTION_TEXT = """[안내] ○○초등학교 겨울방학 봉사활동
 """
 
 
+# --- v1.10 검증용 문서 ----------------------------------------------------
+# 1) 제목만 있는 안내문 — 라벨이 '신청 마감'뿐인 줄에 제목 문맥을 붙여 대상을 밝힌다.
+DEADLINE_TITLE_TEXT = """[학부모 상담 안내]
+
+상담 희망 시간을 아래 기한까지 알려 주세요.
+신청 마감: 12/2 17:00
+"""
+
+# 2) 소제목이 있는 안내문 — 바로 윗 소제목의 대상을 살린다(제목보다 가까운 문맥).
+DEADLINE_SUBHEAD_TEXT = """[알림] 12월 안내
+
+방과후 특강 신청
+
+특강 신청서를 아래 기한까지 제출해 주세요.
+신청 마감: 12/4 18:00
+"""
+
+# 3) 붙일 문맥이 없는 문서 — 이름은 '신청 마감' 그대로, 체크리스트는 '신청 마감 확인'.
+DEADLINE_NO_CONTEXT_TEXT = """안내드립니다. 아래 일정을 확인해 주세요.
+신청 마감: 12/2 17:00
+"""
+
+# 4) 이미 대상이 들어간 이름 — 문맥을 더 붙이지 않는다.
+DEADLINE_NAMED_TEXT = """[안내] 방과후 강좌
+
+수강 신청 마감: 12/10 18:00
+"""
+
+
 def _weekday_dates(start: str, end: str, weekdays: tuple[int, ...]) -> list[str]:
     """순수 달력 계산으로 해당 기간의 요일별 날짜를 센다(RRULE 전개 결과와 대조하기 위한 기준값)."""
     lo, hi = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
@@ -1459,7 +1488,7 @@ def v18_checks() -> list[tuple[str, bool]]:
     needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
     haystack = "".join(new_docs)
     checks.append(("v1.8-6: 새 테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
-    checks.append(("v1.8-6: __version__ = 1.9.0(반복 일정 수정 유지)", __version__ == "1.9.0"))
+    checks.append(("v1.8-6: __version__ = 1.10.0(반복 일정 수정 유지)", __version__ == "1.10.0"))
     return checks
 
 
@@ -1595,7 +1624,94 @@ def v19_checks() -> list[tuple[str, bool]]:
     needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
     haystack = ONE_LINE_TEXT + SENTENCE_MULTI_TEXT + ONE_LINE_NO_DATE_TEXT + BIWEEK_PERIOD_TEXT + TAIL_ACTION_TEXT
     checks.append(("v1.9-5: 새 테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
-    checks.append(("v1.9-5: __version__ = 1.9.0", __version__ == "1.9.0"))
+    checks.append(("v1.9-5: __version__ = 1.10.0(버전 형식 유지)", __version__ == "1.10.0"))
+    return checks
+
+
+def v110_checks() -> list[tuple[str, bool]]:
+    """v1.10 — '마감 마감' 중복 제거 + 라벨만 '신청 마감'인 줄의 문맥 이름 보완."""
+    checks: list[tuple[str, bool]] = []
+
+    # 1) 제목 문맥 — '신청 마감: 12/2 17:00' → '학부모 상담 신청 마감'
+    t1 = tools.call_tool("extract_deadlines", {"text": DEADLINE_TITLE_TEXT, "base_date": BASE})
+    ev1 = find_event(t1, "신청 마감")
+    checks.append(("v1.10-1: '신청 마감' 라벨에 제목 문맥을 붙여 '학부모 상담 신청 마감'",
+                   bool(ev1) and ev1["label"] == "학부모 상담 신청 마감"))
+    checks.append(("v1.10-1: 날짜·종류·마감 표시는 그대로(12/2 17:00 · 신청·접수 · 마감)",
+                   bool(ev1) and ev1["when"] == "2026-12-02 17:00" and ev1["kind"] == "신청·접수"
+                   and ev1.get("deadline") is True))
+    checks.append(("v1.10-1: D-day 계산 그대로(D-1)", bool(ev1) and ev1["d_day"] == "D-1"))
+    an1 = tools.call_tool("analyze_notice", {"text": DEADLINE_TITLE_TEXT, "base_date": BASE})
+    checks.append(("v1.10-1: 요약이 무엇을 신청하는지 밝힘('학부모 상담 신청 마감')",
+                   "학부모 상담 신청 마감" in an1["document"]["summary"]))
+    c1 = tools.call_tool("build_checklist", {"text": DEADLINE_TITLE_TEXT, "base_date": BASE})
+    labels1 = [it["item"] for it in c1["items"]]
+    checks.append(("v1.10-1: 체크리스트 항목 = '학부모 상담 신청 마감 확인'('마감 마감' 없음)",
+                   "학부모 상담 신청 마감 확인" in labels1))
+    dump1 = json.dumps([an1, c1], ensure_ascii=False)
+    checks.append(("v1.10-1: analyze·체크리스트 응답 어디에도 '마감 마감' 0건", "마감 마감" not in dump1))
+    ics1 = tools.call_tool("export_ics_calendar", {"text": DEADLINE_TITLE_TEXT, "base_date": BASE, "ics": "compact"})
+    checks.append(("v1.10-1: 캘린더 일정 이름도 '학부모 상담 신청 마감'",
+                   "SUMMARY:[챙김] 학부모 상담 신청 마감" in ics1["ics"].replace("\r\n ", "")))
+
+    # 2) 가까운 소제목 문맥 — 이미 '신청'이 든 소제목과 겹치지 않게
+    t2 = tools.call_tool("extract_deadlines", {"text": DEADLINE_SUBHEAD_TEXT, "base_date": BASE})
+    ev2 = find_event(t2, "신청 마감")
+    checks.append(("v1.10-2: 윗 소제목('방과후 특강 신청')을 살려 '방과후 특강 신청 마감'",
+                   bool(ev2) and ev2["label"] == "방과후 특강 신청 마감"))
+    checks.append(("v1.10-2: 소제목의 '신청'과 겹쳐 '신청 신청'이 되지 않음",
+                   bool(ev2) and "신청 신청" not in ev2["label"]))
+    checks.append(("v1.10-2: 마감 시각·D-day 그대로(12/4 18:00 · D-3)",
+                   bool(ev2) and ev2["when"] == "2026-12-04 18:00" and ev2["d_day"] == "D-3"))
+    c2 = tools.call_tool("build_checklist", {"text": DEADLINE_SUBHEAD_TEXT, "base_date": BASE})
+    checks.append(("v1.10-2: 체크리스트 항목 = '방과후 특강 신청 마감 확인'",
+                   "방과후 특강 신청 마감 확인" in [it["item"] for it in c2["items"]]))
+
+    # 3) 문맥이 없으면 억지로 만들지 않는다
+    t3 = tools.call_tool("extract_deadlines", {"text": DEADLINE_NO_CONTEXT_TEXT, "base_date": BASE})
+    ev3 = find_event(t3, "신청 마감")
+    checks.append(("v1.10-3: 문맥이 없으면 이름은 '신청 마감' 그대로", bool(ev3) and ev3["label"] == "신청 마감"))
+    c3 = tools.call_tool("build_checklist", {"text": DEADLINE_NO_CONTEXT_TEXT, "base_date": BASE})
+    labels3 = [it["item"] for it in c3["items"]]
+    checks.append(("v1.10-3: 체크리스트는 '신청 마감 확인'(예전 '신청 마감 마감 확인' 아님)",
+                   "신청 마감 확인" in labels3 and not any("마감 마감" in l for l in labels3)))
+
+    # 4) 이미 대상이 든 이름은 그대로
+    t4 = tools.call_tool("extract_deadlines", {"text": DEADLINE_NAMED_TEXT, "base_date": BASE})
+    ev4 = find_event(t4, "수강 신청 마감")
+    checks.append(("v1.10-4: '수강 신청 마감'은 문맥을 더 붙이지 않음", bool(ev4) and ev4["label"] == "수강 신청 마감"))
+    c4 = tools.call_tool("build_checklist", {"text": DEADLINE_NAMED_TEXT, "base_date": BASE})
+    checks.append(("v1.10-4: 체크리스트 = '수강 신청 마감 확인'",
+                   "수강 신청 마감 확인" in [it["item"] for it in c4["items"]]))
+
+    # 5) 한 줄 문서(v1.9) 동작 유지 — 문장형 '신청 마감'도 '마감 마감' 없이 할 일로
+    cl9 = tools.call_tool("build_checklist", {"text": SENTENCE_MULTI_TEXT, "base_date": BASE})
+    checks.append(("v1.10-5: 한 줄 문서의 '신청 마감' 할 일도 '마감 마감' 없이 담김",
+                   any(it["cat"] == "신청" and it["item"].endswith("신청 마감 확인")
+                       and "마감 마감" not in it["item"] for it in cl9["items"])))
+
+    # 6) 응답 길이·회귀·버전
+    sizes = [len(json.dumps(tools.call_tool("analyze_notice", {"text": t, "base_date": BASE}),
+                            ensure_ascii=False))
+             for t in (DEADLINE_TITLE_TEXT, DEADLINE_SUBHEAD_TEXT, DEADLINE_NO_CONTEXT_TEXT, DEADLINE_NAMED_TEXT)]
+    checks.append((f"v1.10-5: 새 문서 analyze_notice도 2,000자 이하(최대 {max(sizes):,}자)",
+                   all(v <= SIZE_LIMIT for v in sizes)))
+    fps = {sid: util.short_fp(tools.run_all({"text": read(fname), "base_date": BASE})["fingerprint"])
+           for sid, fname, _l in SAMPLES}
+    checks.append(("v1.10-5: 샘플 s1~s5 지문 불변(de8f9815·e75101bb·1b6a549b·1bc4ea0e·00f09493)",
+                   fps == {"s1": "de8f9815", "s2": "e75101bb", "s3": "1b6a549b",
+                           "s4": "1bc4ea0e", "s5": "00f09493"}))
+    banned = ("하세요", "하십시오", "하시오", "부르세요", "먼저", "이어서",
+              "호출하", "사용하", "권장", "선행", "순서", "우선")
+    texts = [srv.INSTRUCTIONS]
+    for tool in tools.TOOLS:
+        texts += [tool["name"], tool["title"], tool["description"]] + _schema_texts(tool["inputSchema"])
+    checks.append(("v1.10-6: INSTRUCTIONS·도구 설명에 명령형·호출 순서 표현 0건",
+                   not any(b in t for t in texts for b in banned)))
+    needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
+    haystack = DEADLINE_TITLE_TEXT + DEADLINE_SUBHEAD_TEXT + DEADLINE_NO_CONTEXT_TEXT + DEADLINE_NAMED_TEXT
+    checks.append(("v1.10-6: 새 테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
+    checks.append(("v1.10-6: __version__ = 1.10.0", __version__ == "1.10.0"))
     return checks
 
 
@@ -1971,6 +2087,10 @@ def main() -> int:
     v19_passed = sum(1 for _, ok in v19 if ok)
     all_ok &= v19_passed == len(v19)
 
+    v110 = v110_checks()
+    v110_passed = sum(1 for _, ok in v110 if ok)
+    all_ok &= v110_passed == len(v110)
+
     lines = lines[:6] + [
         "",
         "## 요약",
@@ -2023,6 +2143,12 @@ def main() -> int:
         "| 검증 항목 | 결과 |",
         "| --- | --- |",
     ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v19] + [
+        "",
+        f"## v1.10 '마감 마감' 중복 제거 · '신청 마감' 문맥 이름 보완 검증 ({v110_passed}/{len(v110)})",
+        "",
+        "| 검증 항목 | 결과 |",
+        "| --- | --- |",
+    ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v110] + [
         "",
         "## 도구 응답 길이(에이전트에게 돌아가는 JSON, 글자 수)",
         "",
