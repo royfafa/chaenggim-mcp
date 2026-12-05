@@ -136,7 +136,14 @@ REC_WEEKLY_RE = re.compile(
 REC_MONTHLY_RE = re.compile(r"(?:매월|매달)\s*(?P<dom>\d{1,2})\s*일(?=\s|$|[,.)])")
 # '매주 수요일 급식 없음'·'매주 금요일 휴무'·'매주 화요일 미운영'처럼 안내·부정을 적은 줄은
 # 지켜야 할 일정이 아니므로 반복 일정에서 뺀다.
+# 다만 괄호 안 부연('별도 준비물 없음')은 그 주기의 서술이 아니므로 밖에서 판단한다(v1.8).
 REC_NEGATIVE_RE = re.compile(r"없음|없습니다|없어요|휴무|휴강|미운영|미실시|운영하지\s*않|급식\s*없|수업\s*없")
+# 괄호(소괄호·대괄호·중괄호·전각 괄호) 안 부연. 겹친 괄호는 안쪽부터 지운다.
+PAREN_NOTE_RE = re.compile(r"\([^()]*\)|\[[^\[\]]*\]|\{[^{}]*\}|（[^（）]*）")
+# 문장 경계(마침표·세미콜론) — 같은 문장 안의 서술만 본다.
+CLAUSE_RE = re.compile(r"[^.;。]+")
+# '~까지'만 적힌 반복: 날짜 하나 뒤에 '까지'가 바로 오는 표기.
+UNTIL_TAIL_RE = re.compile(r"^\s*(?:까지|까지입니다|까지임|까지로)")
 
 
 def find_recurrence(line: str) -> dict | None:
@@ -185,9 +192,38 @@ def find_recurrence(line: str) -> dict | None:
     }
 
 
+def _without_paren_notes(line: str) -> str:
+    """괄호 안 부연을 걷어 낸 본문.
+
+    '매주 수요일 체육 수업 (별도 준비물 없음)' → '매주 수요일 체육 수업' —
+    괄호 안 '없음'은 그 주기의 서술이 아니므로 일정을 걸러내지 않는다(v1.8).
+    """
+    s = line
+    while True:
+        stripped = PAREN_NOTE_RE.sub(" ", s)
+        if stripped == s:
+            return s
+        s = stripped
+
+
 def is_negative_notice(line: str) -> bool:
-    """반복 표기가 있어도 일정이 아니라 안내인 줄('급식 없음'·'휴무'·'미운영')."""
-    return bool(REC_NEGATIVE_RE.search(line))
+    """반복 표기가 있어도 일정이 아니라 안내인 줄('급식 없음'·'휴무'·'미운영').
+
+    괄호 밖 본문에서 `매주 ○요일`이 들어 있는 문장의 서술만 본다.
+    (괄호 안 부연의 '없음'은 일정을 지우지 않는다.)
+    """
+    bare = _without_paren_notes(line)
+    if not REC_NEGATIVE_RE.search(bare):
+        return False
+    rec = find_recurrence(bare)
+    if not rec:
+        return True
+    clause = bare
+    for m in CLAUSE_RE.finditer(bare):
+        if m.start() <= rec["match"][0] < m.end():
+            clause = m.group(0)
+            break
+    return bool(REC_NEGATIVE_RE.search(clause))
 
 
 def find_recurrence_period(line: str, line_no: int, base: dt.date) -> tuple[dict, dict] | None:
@@ -205,9 +241,71 @@ def find_recurrence_period(line: str, line_no: int, base: dt.date) -> tuple[dict
     return None
 
 
-def rrule_until(rrule: str, until_date: str) -> str:
-    """반복 규칙에 종료일(UNTIL)을 붙인다. 예: …;UNTIL=20270122T235959Z"""
-    return rrule + ";UNTIL=" + until_date.replace("-", "") + "T235959Z"
+def find_recurrence_until_only(line: str, line_no: int, base: dt.date) -> dict | None:
+    """'… 2027년 1월 22일까지'처럼 종료일 하나만 적힌 반복의 종료일 토큰.
+
+    시작일이 따로 없으므로 기준일(base) 이후 첫 해당 요일부터 반복하고,
+    적힌 날짜를 UNTIL로 쓴다. 날짜가 하나뿐이고 바로 뒤에 '까지'가 올 때만 인정한다.
+    """
+    toks = D.find_tokens(line, line_no, base)
+    if len(toks) != 1:
+        return None
+    tok = toks[0]
+    if UNTIL_TAIL_RE.match(line[tok["end"]:tok["end"] + 8]):
+        return tok
+    return None
+
+
+# 한국시각 23:59:59 = UTC 14:59:59. 시간 지정 일정의 UNTIL은 RFC 5545에 따라 UTC(Z)로 적는다.
+# 23:59:59Z로 적으면 한국시각 다음 날 08:59:59가 되어, 종료일 다음 날 아침 일정이 하루 더 생긴다(v1.8).
+UNTIL_KST_END_UTC = "T145959Z"
+
+
+def rrule_until(rrule: str, until_date: str, all_day: bool = False) -> str:
+    """반복 규칙에 종료일(UNTIL)을 붙인다(RFC 5545 형식).
+
+    - 종일 반복: DTSTART가 DATE이므로 UNTIL도 DATE — `…;UNTIL=20270122`.
+    - 시간 지정 반복: DTSTART가 TZID 현지 시각이므로 UNTIL은 UTC — `…;UNTIL=20270122T145959Z`
+      (한국시각 1/22 23:59:59).
+    """
+    day = until_date.replace("-", "")
+    return rrule + ";UNTIL=" + (day if all_day else day + UNTIL_KST_END_UTC)
+
+
+# 일정 이름 후보에서 걷어 낼 시각·주기·기간 표기.
+REC_TIME_WORD_RE = re.compile(
+    r"(?:오전|오후)\s*\d{1,2}\s*시(?:\s*\d{1,2}\s*분)?"
+    r"|\d{1,2}\s*시(?:\s*\d{1,2}\s*분)?"
+    r"|\d{1,2}\s*:\s*\d{2}(?:\s*[~∼\-–—]\s*\d{1,2}\s*:\s*\d{2})?"
+    r"|오전|오후"
+)
+REC_FILLER_RE = re.compile(r"매주|격주|매월|매달|부터|까지")
+REC_MARK_RE = re.compile(r"[()\[\]{}<>·:;,~∼\-–—/\\|]")
+
+
+def _recur_label(segment: str) -> str:
+    """반복 표기 주변 글자에서 일정 이름만 남긴다(시각·주기·기간·구두점 제거).
+
+    '방과후 수업 ' → '방과후 수업', ' 오전 8시 (' → '' (시각만 있어 이름이 없음).
+    """
+    if not segment:
+        return ""
+    s = _without_paren_notes(segment)
+    s = REC_TIME_WORD_RE.sub(" ", s)
+    s = REC_FILLER_RE.sub(" ", s)
+    s = DATE_RE.sub(" ", s)
+    s = REC_MARK_RE.sub(" ", s)
+    s = re.sub(r"\s{2,}", " ", s)
+    return util.clean_label(s, 40)
+
+
+def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """지정한 구간(반복 표기·날짜 토큰)을 공백으로 가린 같은 길이의 문자열."""
+    chars = list(text)
+    for start, end in spans:
+        for k in range(max(0, start), min(end, len(chars))):
+            chars[k] = " "
+    return "".join(chars)
 
 
 def recurrence_label(segment: str) -> str:
@@ -494,12 +592,19 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
         period = find_recurrence_period(raw, i + 1, base)
         if period:
             rec_plans[i] = {"rec": rec, "period": period}
+            continue
+        until_tok = find_recurrence_until_only(raw, i + 1, base)
+        if until_tok:
+            # '~까지'만 적힌 반복: 기준일 이후 첫 해당 요일부터 적힌 날짜(UNTIL)까지.
+            rec_plans[i] = {"rec": rec, "until_only": until_tok}
         elif D.find_tokens(raw, i + 1, base):
             # 날짜가 하나만 적힌 줄은 그 날짜를 그대로 쓰고 반복은 붙이지 않는다(날짜 일정으로 처리).
             rec_plans[i] = {"skip_recur": True}
         else:
             rec_plans[i] = {"rec": rec, "period": None}
-    period_lines = {i for i, plan in rec_plans.items() if plan.get("period")}
+    period_lines = {
+        i for i, plan in rec_plans.items() if plan.get("period") or plan.get("until_only")
+    }
     skip_lines = {i for i, plan in rec_plans.items() if plan.get("skip")}
 
     per_line: list[tuple[int, str, list[dict]]] = []
@@ -598,35 +703,61 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
             )
             j += 2 if b else 1
 
-    # 반복 일정: '매주 화·목'·'매월 15일'처럼 주기만 적힌 줄, 그리고
-    # '매주 화·목 방과후 수업 14:00 (12/29~1/22)'처럼 기간이 함께 적힌 줄.
+    # 반복 일정: '매주 화·목'·'매월 15일'처럼 주기만 적힌 줄, 기간(12/29~1/22)이 함께 적힌 줄,
+    # 종료일만 적힌 줄('2027년 1월 22일까지'). 일정 이름은 반복 표기 앞 글자도 후보로 본다(v1.8).
     for i, plan in sorted(rec_plans.items()):
         if plan.get("skip") or plan.get("skip_recur"):
             continue
         raw = lines[i]
         rec = plan["rec"]
         period = plan.get("period")
+        until_tok = plan.get("until_only")
+        m_start, m_end = rec["match"]
+        line_toks = D.find_tokens(raw, i + 1, base)
+        masked = _mask_spans(
+            raw, [(m_start, m_end)] + [(t["start"], t["end"]) for t in line_toks]
+        )
         if period:
             # 기간이 있는 반복: 기간 시작일 이후 첫 해당 요일부터, 기간 마지막 날까지(UNTIL).
             start_tok, end_tok = period
             occur = first_occurrence(rec, dt.date.fromisoformat(start_tok["date"]))
-            segment = raw[rec["match"][1]:start_tok["start"]]
-            ts = D.times_in(segment)
-            if not ts:  # 시간이 기간 괄호 뒤에 적힌 경우
-                ts = D.times_in(raw[end_tok["end"]:])
-            label = recurrence_label(segment)
-            recurrence = {k: rec[k] for k in ("freq", "interval", "days", "by_month_day", "text")}
-            recurrence["until"] = end_tok["date"]
-            rrule = rrule_until(rec["rrule"], end_tok["date"])
-        else:
-            rest = raw[rec["match"][1]:]
-            ts = D.times_in(rest)
+            until_date = end_tok["date"]
+            mid_end = start_tok["start"] if start_tok["start"] >= m_end else m_end
+            tail_from = end_tok["end"]
+        elif until_tok:
+            # 종료일만 적힌 반복: 기준일 이후 첫 해당 요일부터 적힌 날짜까지.
             occur = first_occurrence(rec, base)
-            label = recurrence_label(rest)
-            recurrence = {k: rec[k] for k in ("freq", "interval", "days", "by_month_day", "text")}
-            rrule = rec["rrule"]
+            until_date = until_tok["date"]
+            mid_end = until_tok["start"] if until_tok["start"] >= m_end else m_end
+            tail_from = until_tok["end"]
+        else:
+            occur = first_occurrence(rec, base)
+            until_date = None
+            mid_end = len(raw)
+            tail_from = len(raw)
+
+        # 시간은 반복 표기 뒤 조각 → 기간 꼬리 → 줄 전체 순서로 본다(결정적).
+        ts: list[dict] = []
+        for segment in (raw[m_end:mid_end], raw[tail_from:], raw):
+            ts = D.times_in(segment)
+            if ts:
+                break
         start_t = ts[0] if ts else None
         end_t = ts[1] if len(ts) >= 2 else None
+
+        # 일정 이름 후보: 반복 표기 앞 글자 → 표기 뒤(기간·종료일 앞) 글자 → 기간·종료일 뒤 글자.
+        label = ""
+        for segment in (masked[:m_start], masked[m_end:mid_end], masked[tail_from:]):
+            cand = _recur_label(segment)
+            if len(cand) >= 2 and util.has_korean(cand, 2):
+                label = cand
+                break
+        recurrence = {k: rec[k] for k in ("freq", "interval", "days", "by_month_day", "text")}
+        if until_date:
+            recurrence["until"] = until_date
+            rrule = rrule_until(rec["rrule"], until_date, all_day=start_t is None)
+        else:
+            rrule = rec["rrule"]
         if not util.has_korean(label, 2):
             heading_cand = util.clean_label(heading_by_line.get(i, ""), 30)
             label = heading_cand if len(heading_cand) >= 2 else "반복 일정"
@@ -652,7 +783,7 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
                 "assumptions": [],
             }
         )
-        if period is None:
+        if until_date is None:
             warnings.append(
                 f"'{label}' 반복 일정은 끝나는 날이 없어 계속 반복됩니다 — 반복 종료일을 확인해 주세요"
             )
@@ -660,6 +791,11 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
                 warnings.append(
                     f"'{label}' 격주 첫 회 날짜는 기준일 기준으로 잡았으니 첫 주 여부를 확인하세요"
                 )
+        elif until_date < start_date:
+            warnings.append(
+                f"'{label}' 반복 종료일({until_date})이 첫 발생일({start_date})보다 앞서 "
+                "반복이 만들어지지 않습니다 — 원문 날짜를 확인해 주세요"
+            )
 
     # 중복 제거(같은 라벨·같은 시작) 후 고정 정렬
     seen = set()

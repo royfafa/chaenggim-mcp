@@ -44,7 +44,9 @@ INSTRUCTIONS = (
     "'매주 화·목 수업', '매월 15일 납부'처럼 주기가 적힌 줄은 반복 일정으로 해석해 "
     "rrule(예: FREQ=WEEKLY;BYDAY=TU,TH)과 캘린더 RRULE 줄로 돌려줍니다. "
     "반복 일정의 구글 캘린더 링크에는 recur=RRULE 값이 함께 붙고, '매주 화·목 14:00 (12/29~1/22)'처럼 "
-    "기간이 적힌 반복은 기간 첫 해당일부터 종료일(UNTIL)까지 반복됩니다."
+    "기간이 적힌 반복은 기간 첫 해당일부터 종료일(UNTIL)까지 반복됩니다. "
+    "종료일(UNTIL)은 종일 일정이면 DATE(YYYYMMDD), 시간 지정 일정이면 UTC(YYYYMMDDT145959Z = "
+    "한국시각 23:59:59)로 적으며, '2027년 1월 22일까지'처럼 종료일만 적힌 반복도 지원합니다."
 )
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 

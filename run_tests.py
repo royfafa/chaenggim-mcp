@@ -1086,6 +1086,80 @@ RECUR_DIFF_OLD = """[안내] ○○초등학교 방과후학교 안내
 RECUR_DIFF_NEW = RECUR_DIFF_OLD.replace("매주 화 ", "매주 목 ")
 RECUR_DIFF_UNTIL = RECUR_DIFF_OLD.replace("1/22", "2/5")
 
+# --- v1.8 검증용 문서 ----------------------------------------------------
+# 1) 아침 시간 지정 반복 — UNTIL을 KST 23:59:59(=UTC 14:59:59)로 적어 종료일 다음 날(1/23 08:00)이 생기지 않게.
+RECUR_MORNING_TEXT = """[안내] ○○유치원 주말 수영 안내
+
+매주 금·토 오전 8시 (12/4~1/22) 수영 교실
+제출서류: 참가 신청서 1부
+"""
+
+# 2) '매주' 앞쪽 일정 이름 — 윗줄 제목('겨울방학 안내')으로 대체되지 않는다.
+RECUR_LABEL_BEFORE_TEXT = """[안내] ○○초등학교 겨울방학 안내
+
+방과후 수업 매주 화·목 14:00 (12/29~1/22)
+제출서류: 참가 신청서 1부
+"""
+RECUR_LABEL_DATES_FIRST_TEXT = """[안내] ○○초등학교 겨울방학 안내
+
+12/29부터 1/22까지 매주 화·목 14:00 방과후 수업
+제출서류: 참가 신청서 1부
+"""
+
+# 3) 종료일만 적힌 반복 — 기준일 이후 첫 해당 요일부터 2027-01-22까지, 14:00 유지.
+RECUR_UNTIL_ONLY_TEXT = """[안내] ○○초등학교 방과후 안내
+
+방과후 수업: 매주 화·목 14:00, 2027년 1월 22일까지
+제출서류: 참가 신청서 1부
+"""
+
+# 4) 괄호 안 '없음'은 무시하고, 괄호 밖 '휴무' 줄만 반복 일정에서 뺀다.
+RECUR_PAREN_TEXT = """[안내] ○○초등학교 체육 안내
+
+매주 수요일 체육 수업 (별도 준비물 없음)
+매주 금요일 휴무
+제출서류: 신청서 1부
+"""
+
+# 5) 종일 반복 — DTSTART가 DATE이므로 UNTIL도 DATE(YYYYMMDD) 형식.
+RECUR_ALLDAY_TEXT = """[안내] ○○초등학교 겨울방학 안내
+
+매주 금 겨울방학 특강 (12/4~1/22)
+제출서류: 참가 신청서 1부
+"""
+
+
+def _weekday_dates(start: str, end: str, weekdays: tuple[int, ...]) -> list[str]:
+    """순수 달력 계산으로 해당 기간의 요일별 날짜를 센다(RRULE 전개 결과와 대조하기 위한 기준값)."""
+    lo, hi = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
+    out = []
+    day = lo
+    while day <= hi:
+        if day.weekday() in weekdays:
+            out.append(day.isoformat())
+        day += dt.timedelta(days=1)
+    return out
+
+
+def _expand_rrule(rrule_text: str, first: str, time_str: str | None) -> list[dt.datetime]:
+    """RRULE을 실제 발생일까지 전개한다(python-dateutil).
+
+    ICS와 같은 기준을 쓴다: 시간 지정 일정은 Asia/Seoul 현지 시각, 종일 일정은 날짜(자정).
+    """
+    from itertools import islice
+    from zoneinfo import ZoneInfo
+
+    from dateutil.rrule import rrulestr  # 검증 환경 의존성(python-dateutil)
+
+    if time_str:
+        start_dt = dt.datetime.fromisoformat(first + "T" + time_str).replace(
+            tzinfo=ZoneInfo("Asia/Seoul")
+        )
+    else:
+        start_dt = dt.datetime.fromisoformat(first)
+    rule = rrulestr(rrule_text, dtstart=start_dt)
+    return list(islice(rule, 400))
+
 
 def v17_checks() -> list[tuple[str, bool]]:
     """v1.7 — 기간 있는 반복·풀어 쓴 요일·부정 문구 제외·diff 요일 변경 + 리뷰 디테일 3건."""
@@ -1099,8 +1173,8 @@ def v17_checks() -> list[tuple[str, bool]]:
                    bool(ev) and ev["when"].startswith("2026-12-29 14:00")))
     checks.append(("v1.7-1: 기간 시작일(12/29 화)이 첫 발생일",
                    bool(ev) and ev["when"][:10] == "2026-12-29" and ev.get("d_day") == "D-28"))
-    checks.append(("v1.7-1: RRULE에 UNTIL=20270122T235959Z",
-                   bool(ev) and ev.get("rrule") == "FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T235959Z"))
+    checks.append(("v1.7-1: RRULE에 UNTIL=20270122T145959Z (v1.8에서 UTC 시각 교정)",
+                   bool(ev) and ev.get("rrule") == "FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T145959Z"))
     checks.append(("v1.7-1: 종일 일정이 아님(all_day false)", bool(ev) and "14:00" in ev["when"] and not ev["when"].endswith("00:00")))
     checks.append(("v1.7-1: 일정 제목이 '14:00 ('로 깨지지 않음", bool(ev) and ev["label"] == "방과후 수업"))
     checks.append(("v1.7-1: 반복 표기에 종료일(until) 포함",
@@ -1113,10 +1187,10 @@ def v17_checks() -> list[tuple[str, bool]]:
     checks.append(("v1.7-1: ICS가 25일 연속(DTEND 20270123)이 아니라 12/29 하루",
                    span == ("20261229T140000", "20261229T150000")))
     rrule_lines = [l for l in ics["ics"].replace("\r\n ", "").split("\r\n") if l.startswith("RRULE:")]
-    checks.append(("v1.7-1: ICS RRULE 한 줄(UNTIL 포함)",
-                   rrule_lines == ["RRULE:FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T235959Z"]))
+    checks.append(("v1.7-1: ICS RRULE 한 줄(UNTIL=20270122T145959Z 포함)",
+                   rrule_lines == ["RRULE:FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T145959Z"]))
     glink = next((u for u in (ics.get("google_links") or [])
-                  if u.endswith("&recur=RRULE:FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T235959Z")), None)
+                  if u.endswith("&recur=RRULE:FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T145959Z")), None)
     checks.append(("v1.7-1: 구글 캘린더 링크에 recur=RRULE(UNTIL 포함)", glink is not None))
     plain = tools.call_tool("export_ics_calendar", {"text": s1_text, "base_date": BASE})
     checks.append(("v1.7-1: 반복이 없는 일정 링크에는 recur를 붙이지 않음",
@@ -1124,14 +1198,14 @@ def v17_checks() -> list[tuple[str, bool]]:
     an = tools.call_tool("analyze_notice", {"text": RECUR_PERIOD_TEXT, "base_date": BASE})
     arow = find_event(an, "방과후 수업")
     checks.append(("v1.7-1: analyze_notice 일정에도 rrule·repeat·until",
-                   bool(arow) and arow.get("rrule", "").endswith("UNTIL=20270122T235959Z")
+                   bool(arow) and arow.get("rrule", "").endswith("UNTIL=20270122T145959Z")
                    and arow.get("repeat") == "매주 화·목" and arow.get("until") == "2027-01-22"))
     re_use = tools.call_tool("extract_deadlines", {
         "analysis": tools.call_tool("parse_notice", {"text": RECUR_PERIOD_TEXT, "base_date": BASE}),
         "base_date": BASE})
     rrow = next((e for e in re_use["events"] if e["label"] == "방과후 수업"), None)
     checks.append(("v1.7-1: analysis로 이어받아도 UNTIL·until 유지",
-                   bool(rrow) and rrow.get("rrule", "").endswith("UNTIL=20270122T235959Z")
+                   bool(rrow) and rrow.get("rrule", "").endswith("UNTIL=20270122T145959Z")
                    and rrow.get("until") == "2027-01-22"))
 
     # 2) 종료일 없는 반복 경고
@@ -1229,7 +1303,136 @@ def v17_checks() -> list[tuple[str, bool]]:
     # v1.7에서 추가한 테스트용 문서(새 문서에 우연히 개인정보가 섞이지 않았는지)
     haystack += RECUR_PERIOD_TEXT + RECUR_SPELLED_TEXT + RECUR_NEGATIVE_TEXT + RECUR_DIFF_OLD
     checks.append(("v1.7-9: 코드·화면·샘플·테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
-    checks.append(("v1.7-9: __version__ = 1.7.0", __version__ == "1.7.0"))
+    return checks
+
+
+def v18_checks() -> list[tuple[str, bool]]:
+    """v1.8 — UNTIL 형식(UTC·DATE)·'매주' 앞 이름·'~까지' 반복·괄호 안 '없음' 무시."""
+    checks: list[tuple[str, bool]] = []
+
+    # 0) RRULE 전개 검증 도구(python-dateutil)
+    try:
+        _expand_rrule("FREQ=WEEKLY;BYDAY=FR;UNTIL=20270122T145959Z", "2026-12-04", "08:00")
+        dateutil_ok = True
+    except Exception:  # noqa: BLE001 - 도구가 없으면 아래 항목이 의미 없다
+        dateutil_ok = False
+    checks.append(("v1.8-0: RRULE 전개 검증 도구(python-dateutil) 사용 가능", dateutil_ok))
+    if not dateutil_ok:
+        return checks
+
+    # 1) 시간 지정 반복의 UNTIL — 한국시각 23:59:59를 UTC(14:59:59Z)로 적는다
+    ex = tools.call_tool("extract_deadlines", {"text": RECUR_MORNING_TEXT, "base_date": BASE})
+    ev = find_event(ex, "수영")
+    checks.append(("v1.8-1: 일정 이름이 '오전 8시'가 아니라 '수영 교실'",
+                   bool(ev) and ev["label"] == "수영 교실"))
+    checks.append(("v1.8-1: RRULE UNTIL=20270122T145959Z(KST 23:59:59 = UTC 14:59:59)",
+                   bool(ev) and ev.get("rrule") == "FREQ=WEEKLY;BYDAY=FR,SA;UNTIL=20270122T145959Z"))
+    expect = _weekday_dates("2026-12-04", "2027-01-22", (4, 5))
+    occ = _expand_rrule(ev["rrule"], "2026-12-04", "08:00") if ev else []
+    dates = [o.date().isoformat() for o in occ]
+    checks.append((f"v1.8-1: dateutil 전개 {len(occ)}회 · 달력 계산 {len(expect)}회와 일치",
+                   bool(occ) and dates == expect))
+    checks.append(("v1.8-1: 마지막 발생 2027-01-22 08:00 · 1/23 없음",
+                   bool(occ) and occ[-1].isoformat().startswith("2027-01-22T08:00")
+                   and "2027-01-23" not in dates))
+    old = _expand_rrule("FREQ=WEEKLY;BYDAY=FR,SA;UNTIL=20270122T235959Z", "2026-12-04", "08:00")
+    checks.append(("v1.8-1: 회귀 방지 — 구 형식(235959Z)이면 1/23 08:00이 한 번 더 생김이 전개에서 확인됨",
+                   len(old) == len(expect) + 1 and old[-1].date().isoformat() == "2027-01-23"))
+    ics1 = tools.call_tool("export_ics_calendar", {"text": RECUR_MORNING_TEXT, "base_date": BASE, "ics": "compact"})
+    raw1 = ics1["ics"].replace("\r\n ", "")
+    rrule1 = [l for l in raw1.split("\r\n") if l.startswith("RRULE:")]
+    checks.append(("v1.8-1: ICS RRULE 줄도 UNTIL=20270122T145959Z",
+                   rrule1 == ["RRULE:FREQ=WEEKLY;BYDAY=FR,SA;UNTIL=20270122T145959Z"]))
+    checks.append(("v1.8-1: 구글 캘린더 링크 recur에도 같은 UNTIL",
+                   any(u.endswith("&recur=RRULE:FREQ=WEEKLY;BYDAY=FR,SA;UNTIL=20270122T145959Z")
+                       for u in ics1.get("google_links") or [])))
+
+    # 2) '매주' 앞쪽 일정 이름
+    for tag, text in (("매주 앞", RECUR_LABEL_BEFORE_TEXT), ("날짜 먼저", RECUR_LABEL_DATES_FIRST_TEXT)):
+        exl = tools.call_tool("extract_deadlines", {"text": text, "base_date": BASE})
+        evl = find_event(exl, "방과후 수업")
+        checks.append((f"v1.8-2: {tag} — 이름 '방과후 수업'(윗줄 '겨울방학 안내'로 대체되지 않음)",
+                       bool(evl) and evl["label"] == "방과후 수업"))
+        checks.append((f"v1.8-2: {tag} — 첫 발생 2026-12-29 14:00 · UNTIL 유지",
+                       bool(evl) and evl.get("when") == "2026-12-29 14:00"
+                       and evl.get("rrule", "").endswith("UNTIL=20270122T145959Z")))
+    ics2 = tools.call_tool("export_ics_calendar", {"text": RECUR_LABEL_BEFORE_TEXT, "base_date": BASE, "ics": "compact"})
+    raw2 = ics2["ics"].replace("\r\n ", "")
+    checks.append(("v1.8-2: ICS SUMMARY가 '방과후 수업'", "SUMMARY:[챙김] 방과후 수업" in raw2))
+
+    # 3) '~까지' 종료일만 적힌 반복
+    exu = tools.call_tool("extract_deadlines", {"text": RECUR_UNTIL_ONLY_TEXT, "base_date": BASE})
+    evu = find_event(exu, "방과후 수업")
+    checks.append(("v1.8-3: 종료일('까지')만 있는 반복도 1건으로 남음",
+                   len(exu["events"]) == 1 and bool(evu)))
+    checks.append(("v1.8-3: 시작은 기준일 이후 첫 해당 요일 2026-12-01 14:00",
+                   bool(evu) and evu.get("when") == "2026-12-01 14:00"))
+    checks.append(("v1.8-3: RRULE FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T145959Z",
+                   bool(evu) and evu.get("rrule") == "FREQ=WEEKLY;BYDAY=TU,TH;UNTIL=20270122T145959Z"))
+    checks.append(("v1.8-3: 사람용 반복 표기·종료일 함께 반환",
+                   bool(evu) and evu.get("repeat") == "매주 화·목" and evu.get("until") == "2027-01-22"))
+    checks.append(("v1.8-3: 종일이 아니라 14:00 시간 유지",
+                   bool(evu) and "14:00" in evu.get("when", "") and not evu.get("when", "").endswith("00:00")))
+    checks.append(("v1.8-3: 기간 있는 반복에 '끝나는 날이 없어' 경고 없음",
+                   not any("끝나는 날이 없어" in w for w in exu.get("warnings") or [])))
+    exp3 = _weekday_dates("2026-12-01", "2027-01-22", (1, 3))
+    occ3 = _expand_rrule(evu["rrule"], "2026-12-01", "14:00") if evu else []
+    dates3 = [o.date().isoformat() for o in occ3]
+    checks.append((f"v1.8-3: dateutil 전개 {len(occ3)}회 · 마지막 {exp3[-1]} 14:00(1/23 이후 없음)",
+                   bool(occ3) and dates3 == exp3 and occ3[-1].strftime("%H:%M") == "14:00"))
+
+    # 4) 부정 필터 — 괄호 안 '없음'은 무시
+    exp_ = tools.call_tool("extract_deadlines", {"text": RECUR_PAREN_TEXT, "base_date": BASE})
+    labels = [e["label"] for e in exp_["events"]]
+    checks.append(("v1.8-4: '매주 수요일 체육 수업 (별도 준비물 없음)'이 0건으로 걸러지지 않음",
+                   labels == ["체육 수업"]))
+    checks.append(("v1.8-4: 괄호 밖 '매주 금요일 휴무' 줄은 그대로 제외",
+                   len(labels) == 1 and all("휴무" not in l for l in labels)))
+    checks.append(("v1.8-4: 체육 수업은 BYDAY=WE 반복",
+                   (exp_["events"][0] if exp_["events"] else {}).get("rrule") == "FREQ=WEEKLY;BYDAY=WE"))
+    checks.append(("v1.8-4: 괄호 안 문구가 일정 이름에 남지 않음",
+                   all("준비물" not in l for l in labels)))
+
+    # 5) 종일 반복은 UNTIL도 DATE 형식
+    exa = tools.call_tool("extract_deadlines", {"text": RECUR_ALLDAY_TEXT, "base_date": BASE})
+    eva = find_event(exa, "겨울방학 특강")
+    checks.append(("v1.8-5: 종일 반복 RRULE UNTIL=20270122(DATE 형식, 시각·Z 없음)",
+                   bool(eva) and eva.get("rrule") == "FREQ=WEEKLY;BYDAY=FR;UNTIL=20270122"))
+    exp5 = _weekday_dates("2026-12-04", "2027-01-22", (4,))
+    occ5 = _expand_rrule(eva["rrule"], "2026-12-04", None) if eva else []
+    checks.append((f"v1.8-5: dateutil 전개 {len(occ5)}회 · 마지막 {exp5[-1]}(종료일 포함, 1/29 없음)",
+                   bool(occ5) and [o.date().isoformat() for o in occ5] == exp5))
+    ics5 = tools.call_tool("export_ics_calendar", {"text": RECUR_ALLDAY_TEXT, "base_date": BASE, "ics": "compact"})
+    raw5 = ics5["ics"].replace("\r\n ", "")
+    checks.append(("v1.8-5: ICS가 DTSTART;VALUE=DATE + RRULE(DATE UNTIL)",
+                   "DTSTART;VALUE=DATE:20261204" in raw5
+                   and "RRULE:FREQ=WEEKLY;BYDAY=FR;UNTIL=20270122" in raw5))
+
+    # 6) 응답 길이·지문·보안·버전
+    new_docs = (RECUR_MORNING_TEXT, RECUR_LABEL_BEFORE_TEXT, RECUR_LABEL_DATES_FIRST_TEXT,
+                RECUR_UNTIL_ONLY_TEXT, RECUR_PAREN_TEXT, RECUR_ALLDAY_TEXT)
+    sizes = [len(json.dumps(tools.call_tool("analyze_notice", {"text": t, "base_date": BASE}), ensure_ascii=False))
+             for t in new_docs]
+    checks.append((f"v1.8-6: 새 문서 analyze_notice도 2,000자 이하(최대 {max(sizes):,}자)",
+                   all(v <= SIZE_LIMIT for v in sizes)))
+    fps = {sid: util.short_fp(tools.run_all({"text": read(fname), "base_date": BASE})["fingerprint"])
+           for sid, fname, _l in SAMPLES}
+    checks.append(("v1.8-6: 샘플 s1~s5 지문 v1.7과 동일(반복 표기 없는 문서는 결과 불변)",
+                   fps == {"s1": "de8f9815", "s2": "e75101bb", "s3": "1b6a549b",
+                          "s4": "1bc4ea0e", "s5": "00f09493"}))
+    banned = ("하세요", "하십시오", "하시오", "부르세요", "먼저", "이어서",
+              "호출하", "사용하", "권장", "선행", "순서", "우선")
+    texts = [srv.INSTRUCTIONS]
+    for tool in tools.TOOLS:
+        texts += [tool["name"], tool["title"], tool["description"]] + _schema_texts(tool["inputSchema"])
+    checks.append(("v1.8-6: INSTRUCTIONS·도구 설명에 명령형·호출 순서 표현 0건",
+                   not any(b in t for t in texts for b in banned)))
+    checks.append(("v1.8-6: INSTRUCTIONS에 UNTIL 형식(T145959Z·DATE) 서술 포함",
+                   "T145959Z" in srv.INSTRUCTIONS))
+    needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
+    haystack = "".join(new_docs)
+    checks.append(("v1.8-6: 새 테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
+    checks.append(("v1.8-6: __version__ = 1.8.0", __version__ == "1.8.0"))
     return checks
 
 
@@ -1597,6 +1800,10 @@ def main() -> int:
     v17_passed = sum(1 for _, ok in v17 if ok)
     all_ok &= v17_passed == len(v17)
 
+    v18 = v18_checks()
+    v18_passed = sum(1 for _, ok in v18 if ok)
+    all_ok &= v18_passed == len(v18)
+
     lines = lines[:6] + [
         "",
         "## 요약",
@@ -1637,6 +1844,12 @@ def main() -> int:
         "| 검증 항목 | 결과 |",
         "| --- | --- |",
     ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v17] + [
+        "",
+        f"## v1.8 반복 일정 4건 정밀 수정(UNTIL UTC·'매주' 앞 이름·'~까지' 반복·괄호 안 '없음') 검증 ({v18_passed}/{len(v18)})",
+        "",
+        "| 검증 항목 | 결과 |",
+        "| --- | --- |",
+    ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v18] + [
         "",
         "## 도구 응답 길이(에이전트에게 돌아가는 JSON, 글자 수)",
         "",
