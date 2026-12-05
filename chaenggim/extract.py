@@ -90,6 +90,26 @@ CONTEXT_SECTION_RE = re.compile(
     r"안내사항|참고사항|알림사항|신청 방법|신청방법|접수 방법|접수방법|일정|장소|대상|복장|납부|"
     r"문의|기타|안내|알림|참고)$"
 )
+# '※ 우천 시 연기'·'☞ 문의처'처럼 참고 표시로 시작하는 줄은 소제목이 아니라 덧붙인 안내다(v1.12).
+CONTEXT_NOTE_START = ("※", "☞")
+# '실내화, 물통, 세면도구'처럼 쉼표로 나열한 줄은 목록이지 소제목이 아니다(v1.12).
+CONTEXT_LIST_RE = re.compile(r"[,，、]")
+# '○○초등학교 학부모 상담'의 '○○'는 글머리표가 아니라 기관 이름 자리표시자다(v1.12).
+ORG_PLACEHOLDER_RE = re.compile(
+    r"^○+[가-힣A-Za-z]{0,8}(?:초등학교|중학교|고등학교|유치원|어린이집|시청|구청|군청|"
+    r"문화재단|재단|공단|문화원|센터|협회|진흥원)"
+)
+# 같은 줄 앞문장을 끊는 문장 끝 — 숫자 뒤 마침표('2026. 12. 10.')는 날짜 표기라 끊지 않는다(v1.12).
+# 다만 시각 뒤 마침표('… 15:00. 신청 마감: …')는 문장 끝으로 본다(v1.12 보완).
+PRE_SENT_END_RE = re.compile(
+    r"(?:(?<=\d\d:\d\d)|(?<=\d:\d\d))[.。;](?:\s+|$)|(?<![0-9])[.。;](?:\s+|$)"
+)
+# 서술 문장에서 대상 이름만 뽑는다('겨울방학 독서교실을 운영합니다' → '겨울방학 독서교실')(v1.12).
+# 대상을 밝히는 동사만 본다. '상담은 희망자에 한해 진행합니다'처럼 조건 설명은 잡지 않는다.
+SENTENCE_TOPIC_RE = re.compile(
+    r"^(?P<np>[가-힣A-Za-z0-9○ ]{2,24}?)(?:을|를|이|가)\s+"
+    r"(?:운영|실시|진행|개최|모집|시행|마련|접수|진행하오니|운영하오니|실시하오니)"
+)
 # 기관 이름으로 시작하는 소제목은 기관을 걷어 내고 대상만 남긴다('○○초등학교 학부모 상담' → '학부모 상담').
 CONTEXT_ORG_RE = re.compile(
     r"^(?:[○가-힣A-Za-z]{2,10}(?:초등학교|중학교|고등학교|유치원|어린이집|시청|구청|군청|"
@@ -608,11 +628,21 @@ def _context_from_line(raw: str) -> str:
     '제목 미확인 안내문'처럼 제목을 찾지 못한 값도 문맥으로 쓰지 않는다.
     """
     raw_s = (raw or "").strip()
-    # 글머리표로 시작하는 줄('- 실내화'·'• 물통'·'· 준비물')은 목록 항목이다.
-    # 항목 이름은 무엇에 대한 마감인지 알려 주지 않으므로 문맥 후보에서 뺀다(v1.11).
-    if raw_s.startswith(BULLET_START):
+    # '※ 우천 시 연기'처럼 참고 표시로 시작하는 줄은 덧붙인 안내라 문맥이 아니다(v1.12).
+    if raw_s.startswith(CONTEXT_NOTE_START):
         return ""
-    s = util.strip_marker(raw_s)
+    if ORG_PLACEHOLDER_RE.match(raw_s):
+        # '○○초등학교 학부모 상담'은 글머리표 목록이 아니다 — '○○'를 떼지 않고 기관 이름째 걷어 낸다(v1.12).
+        s = raw_s
+    elif raw_s.startswith(BULLET_START):
+        # 글머리표로 시작하는 줄('- 실내화'·'• 물통'·'· 준비물')은 목록 항목이다.
+        # 항목 이름은 무엇에 대한 마감인지 알려 주지 않으므로 문맥 후보에서 뺀다(v1.11).
+        return ""
+    else:
+        s = util.strip_marker(raw_s)
+    # '실내화, 물통, 세면도구'처럼 쉼표로 나열한 줄은 목록이라 문맥으로 쓰지 않는다(v1.12).
+    if CONTEXT_LIST_RE.search(s):
+        return ""
     # '[학부모 상담 안내]'처럼 괄호 표시만 있는 줄은 괄호 속이 제목이다.
     bracket = re.fullmatch(r"\[([^\]]{2,24})\]", s)
     if bracket:
@@ -630,6 +660,54 @@ def _context_from_line(raw: str) -> str:
     return s if util.has_korean(s, 2) else ""
 
 
+INLINE_LABEL_RE = re.compile(r"[,，]?\s*[가-힣 ]{2,8}\s*[:：]")
+
+
+def _topic_of_sentence(seg: str) -> str:
+    """앞문장 하나에서 '무엇에 대한' 대상 이름만 뽑는다(없으면 빈 문자열)(v1.12).
+
+    - '준비물: 실내화, 물통'처럼 라벨 목록 문장은 대상이 아니다.
+    - '…14:00 (12/29~1/22), 준비물: 실내화'처럼 뒤에 붙은 라벨 목록은 잘라 낸다.
+    - '겨울방학 독서교실을 운영합니다'처럼 서술 문장은 대상 이름('겨울방학 독서교실')만 남긴다.
+      대상이 분명하지 않은 설명 문장('희망자에 한해 진행합니다')은 쓰지 않는다.
+    """
+    s = (seg or "").strip()
+    m = INLINE_LABEL_RE.search(s)
+    if m:
+        s = s[:m.start()]
+    s = s.strip(" ,.。;")
+    if not s:
+        return ""
+    if CONTEXT_SENTENCE_RE.search(s):
+        topic = SENTENCE_TOPIC_RE.match(s)
+        if not topic:
+            return ""
+        s = topic.group("np")
+    s = _without_paren_notes(s)
+    s = REC_TIME_WORD_RE.sub(" ", s)
+    # '학부모 상담 12/3 15:00'처럼 날짜가 든 앞문장은 날짜를 걷어 내고 대상 이름만 남긴다(v1.12 보완).
+    s = D.DATE_RE.sub(" ", s)
+    s = REC_FILLER_RE.sub(" ", s)
+    s = util.clean_label(s, 24)
+    if not s or CONTEXT_LIST_RE.search(s) or CONTEXT_SECTION_RE.match(s):
+        return ""
+    s = CONTEXT_ORG_RE.sub("", s).strip()
+    if not util.has_korean(s, 2) or GENERIC_DEADLINE_RE.match(s):
+        return ""
+    return s
+
+
+def _split_prior_sentences(text: str) -> list[str]:
+    """날짜 앞 글자를 문장 단위로 나눈다. 숫자 뒤 마침표(날짜 표기)에서는 끊지 않고, 시각 뒤 마침표('15:00.')는 끊는다(v1.12)."""
+    parts: list[str] = []
+    start = 0
+    for m in PRE_SENT_END_RE.finditer(text):
+        parts.append(text[start:m.start()])
+        start = m.end()
+    parts.append(text[start:])
+    return parts
+
+
 def _prior_sentence_context(masked: str, bounds: list[tuple[int, int]], idx: int) -> str:
     """같은 줄에서 이 문장 바로 앞 문장의 일정 이름을 문맥으로 잡는다(v1.11).
 
@@ -639,13 +717,10 @@ def _prior_sentence_context(masked: str, bounds: list[tuple[int, int]], idx: int
     """
     for k in range(idx - 1, -1, -1):
         start, end = bounds[k]
-        seg = _without_paren_notes(masked[start:end])
-        seg = REC_TIME_WORD_RE.sub(" ", seg)
-        seg = REC_FILLER_RE.sub(" ", seg)
-        seg = util.clean_label(seg, 24)
-        if not util.has_korean(seg, 2) or GENERIC_DEADLINE_RE.match(seg):
-            continue
-        return seg
+        # v1.12: '준비물: 앞치마'처럼 라벨 목록 문장은 건너뛰고 대상이 적힌 문장까지 거슬러 올라간다.
+        seg = _topic_of_sentence(masked[start:end])
+        if seg:
+            return seg
     return ""
 
 
@@ -801,6 +876,12 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
 
             window_end = b["start"] if b else len(line)
             seg = line[a["end"]:window_end]
+            if not b:
+                # 시간은 같은 문장 안에서만 본다. '12/3 15:00. 신청 마감: 12/2 17:00'처럼 마침표 뒤에
+                # 다른 일정의 시각이 있으면 앞 일정의 종료 시각(15:00~17:00)으로 새지 않게 자른다(v1.12 보완).
+                sent_end = PRE_SENT_END_RE.search(line, a["end"])
+                if sent_end:
+                    seg = line[a["end"]:sent_end.start() + 1]
             ts = D.times_in(seg)
             start_t = ts[0] if ts else None
             end_t = ts[1] if (not b and len(ts) >= 2) else None
@@ -809,8 +890,22 @@ def build_events(lines: list[str], base: dt.date, title: str) -> tuple[list[dict
                 ts2 = D.times_in(seg2)
                 end_t = ts2[0] if ts2 else None
 
-            left = util.clean_label(line[:a["start"]])
+            before = line[:a["start"]]
+            prior: list[str] = []
+            sentences = _split_prior_sentences(before)
+            if len(sentences) > 1:
+                # v1.12: 같은 줄에 앞문장이 있으면('…운영합니다. 신청 마감: 12/10') 날짜 바로 앞 문장만
+                # 이름으로 쓰고, 앞문장들은 '신청 마감'의 대상(문맥)을 찾는 데만 쓴다.
+                prior = sentences[:-1]
+                before = sentences[-1]
+            left = util.clean_label(before)
             left = _strip_recurrence_phrase(left)
+            if prior and left and GENERIC_DEADLINE_RE.match(left):
+                for sent in reversed(prior):
+                    ctx = _topic_of_sentence(sent)
+                    if ctx:
+                        left = util.clean_label(_deadline_label(ctx, left), 36)
+                        break
             gap_words = util.clean_label(gap_text.replace("부터", " "), 30)
             if (not left or len(left) <= 4) and util.has_korean(gap_words, 2):
                 left = gap_words

@@ -1220,6 +1220,48 @@ SAME_LINE_CONTEXT_TEXT = "학부모 상담 격주 목요일 15:00 (12/3~1/28). �
 SINGLE_LINE_TEXT = "신청 마감: 12/2 17:00"
 
 
+# --- v1.12 검증용 문서 ----------------------------------------------------
+# 1) 같은 줄 앞문장이 서술 문장 — 문장 통째가 아니라 대상('겨울방학 독서교실')만 문맥으로 쓴다.
+PRIOR_STATEMENT_TEXT = "겨울방학 독서교실을 운영합니다. 신청 마감: 12/10"
+# 1) 같은 줄 앞문장이 라벨 목록 — 준비물 문장은 문맥이 아니다(이름은 '신청 마감' 그대로).
+PRIOR_LABEL_LIST_TEXT = "준비물: 실내화, 물통. 신청 마감: 12/10"
+# 1) 대상이 분명하지 않은 설명 문장 — 억지로 문맥을 만들지 않는다.
+PRIOR_EXPLAIN_TEXT = "상담은 희망자에 한해 진행합니다. 신청 마감: 12/9"
+# 1) 앞문장 + 대상이 든 라벨 — 날짜 바로 앞 문장만 이름으로 쓴다.
+PRIOR_PLAIN_LABEL_TEXT = "겨울방학 독서교실을 운영합니다. 참가 신청: 12/10"
+# 1) 반복 줄 + 준비물 문장 + 마감 — 준비물 문장을 건너뛰고 반복 일정 이름을 문맥으로 쓴다.
+PRIOR_REC_SKIP_TEXT = "학부모 상담 격주 목요일 15:00 (12/3~1/28). 준비물: 앞치마. 신청 마감: 12/2 17:00"
+# 1) 숫자 뒤 마침표(날짜 표기)는 문장 끝으로 보지 않는다.
+DOTTED_DATE_TEXT = "현장학습 안내. 현장학습 일시: 2026. 12. 10.(목) 09:00"
+
+# 2) 쉼표로 나열한 목록 줄 아래의 마감 — 목록이 아니라 제목이 문맥이다.
+COMMA_LIST_CONTEXT_TEXT = """[겨울 캠프 안내]
+실내화, 물통, 세면도구
+신청 마감: 12/10
+"""
+# 3) '※' 참고 줄 아래의 마감 — 참고 문구가 아니라 제목이 문맥이다.
+NOTE_LINE_CONTEXT_TEXT = """[겨울 캠프 안내]
+※ 우천 시 연기
+신청 마감: 12/10
+"""
+# 4) '○○초등학교 학부모 상담' — '○○'는 글머리표가 아니라 기관 자리표시자다.
+ORG_PLACEHOLDER_TEXT = """○○초등학교 학부모 상담
+신청 마감: 12/9
+"""
+# 4) '○ 물통'처럼 띄어 쓴 동그라미는 여전히 글머리표 목록이다.
+CIRCLE_BULLET_TEXT = """[겨울 캠프 안내]
+○ 실내화
+○ 물통
+신청 마감: 12/10
+"""
+# 5) 시각 뒤 마침표('15:00.')에서 문장을 끊는다 — 앞 일정 시각이 마감 시각으로 새지 않는다.
+TIME_SENT_END_TEXT = "학부모 상담 12/3 15:00. 신청 마감: 12/2 17:00"
+# 5) 시각 뒤 마침표 뒤 문장은 마감 라벨만 적힌 문장이다.
+TIME_SENT_END_MEETING_TEXT = "설명회 12/5 10:00. 참석 신청 마감"
+# 5) 날짜 표기('2026. 12. 1.')의 마침표는 여전히 문장 끝이 아니다.
+DOTTED_DATE_SENT_TEXT = "접수 결과는 2026. 12. 1. 발표합니다. 신청 마감: 12/10"
+
+
 def _weekday_dates(start: str, end: str, weekdays: tuple[int, ...]) -> list[str]:
     """순수 달력 계산으로 해당 기간의 요일별 날짜를 센다(RRULE 전개 결과와 대조하기 위한 기준값)."""
     lo, hi = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
@@ -1842,8 +1884,131 @@ def v111_checks() -> list[tuple[str, bool]]:
     needles = ("홍길동", "테스트직업", "테스트기관", "010-0000-0000", "test-user")
     haystack = BULLET_CONTEXT_TEXT + DEADLINE_WORD_TEXT + SAME_LINE_CONTEXT_TEXT + SINGLE_LINE_TEXT
     checks.append(("v1.11-5: 새 테스트 문서에 개인정보 0건", not any(n in haystack for n in needles)))
-    checks.append(("v1.11-6: __version__ = 1.11.0", __version__ == "1.11.0"))
+    checks.append(("v1.11-6: __version__ 1.11.0 이상(경계사례 수정 유지)", _version_at_least(1, 11, 0)))
     checks.append(("v1.11-6: 버전 형식(숫자.숫자.숫자) 유지", re.fullmatch(r"\d+\.\d+\.\d+", __version__) is not None))
+    return checks
+
+
+def v112_checks() -> list[tuple[str, bool]]:
+    """v1.12 — 마감 이름의 문맥: 같은 줄 앞문장 · 쉼표 목록 줄 · '※' 참고 줄 · '○○' 기관 자리표시자."""
+    checks: list[tuple[str, bool]] = []
+
+    def label_of(text: str, kw: str = "마감") -> str | None:
+        ev = find_event(tools.call_tool("extract_deadlines", {"text": text, "base_date": BASE}), kw)
+        return ev["label"] if ev else None
+
+    # 1) 같은 줄 앞문장
+    t1 = tools.call_tool("extract_deadlines", {"text": PRIOR_STATEMENT_TEXT, "base_date": BASE})
+    ev1 = find_event(t1, "신청 마감")
+    checks.append(("v1.12-1: '…운영합니다. 신청 마감' → '겨울방학 독서교실 신청 마감'",
+                   bool(ev1) and ev1["label"] == "겨울방학 독서교실 신청 마감"))
+    checks.append(("v1.12-1: 앞문장 서술어('운영합니다'·마침표)가 이름에 끼지 않음",
+                   bool(ev1) and not any(w in ev1["label"] for w in ("운영합니다", "을 운영", ".", "다 "))))
+    checks.append(("v1.12-1: 날짜·종류·마감·D-day는 그대로(12/10 · 신청·접수 · D-9)",
+                   bool(ev1) and ev1["when"] == "2026-12-10" and ev1["kind"] == "신청·접수"
+                   and ev1.get("deadline") is True and ev1.get("d_day") == "D-9"))
+    c1 = tools.call_tool("build_checklist", {"text": PRIOR_STATEMENT_TEXT, "base_date": BASE})
+    checks.append(("v1.12-1: 체크리스트 = '겨울방학 독서교실 신청 마감 확인'",
+                   "겨울방학 독서교실 신청 마감 확인" in [it["item"] for it in c1["items"]]))
+    checks.append(("v1.12-1: 앞문장이 '준비물: 실내화, 물통'이면 이름은 '신청 마감' 그대로",
+                   label_of(PRIOR_LABEL_LIST_TEXT) == "신청 마감"))
+    checks.append(("v1.12-1: 대상이 없는 설명 문장('희망자에 한해 진행합니다')은 문맥으로 쓰지 않음",
+                   label_of(PRIOR_EXPLAIN_TEXT) == "신청 마감"))
+    checks.append(("v1.12-1: 대상이 든 라벨('참가 신청')은 앞문장 없이 그대로",
+                   label_of(PRIOR_PLAIN_LABEL_TEXT, "신청") == "참가 신청"))
+    t1r = tools.call_tool("extract_deadlines", {"text": PRIOR_REC_SKIP_TEXT, "base_date": BASE})
+    checks.append(("v1.12-1: 반복 줄에서 준비물 문장을 건너뛰고 '학부모 상담 신청 마감'",
+                   find_event(t1r, "마감") is not None and find_event(t1r, "마감")["label"] == "학부모 상담 신청 마감"))
+    rep = next((e for e in t1r.get("events") or [] if e["label"] == "학부모 상담"), None)
+    checks.append(("v1.12-1: 같은 줄 격주 상담 반복 일정도 그대로(12/3 15:00 · 격주 목요일)",
+                   bool(rep) and rep["when"] == "2026-12-03 15:00" and rep.get("repeat") == "격주 목요일"))
+    td = tools.call_tool("extract_deadlines", {"text": DOTTED_DATE_TEXT, "base_date": BASE})
+    evd = next((e for e in td.get("events") or [] if e["when"].startswith("2026-12-10")), None)
+    checks.append(("v1.12-1: 날짜 표기 마침표('2026. 12. 10.')에서 문장을 끊지 않고 이름 = '현장학습 일시'",
+                   bool(evd) and evd["label"] == "현장학습 일시"))
+
+    # 2) 쉼표 목록 줄
+    checks.append(("v1.12-2: 쉼표 목록 줄('실내화, 물통, 세면도구')이 아니라 제목 → '겨울 캠프 신청 마감'",
+                   label_of(COMMA_LIST_CONTEXT_TEXT) == "겨울 캠프 신청 마감"))
+
+    # 3) '※' 참고 줄
+    checks.append(("v1.12-3: '※ 우천 시 연기' 줄이 아니라 제목 → '겨울 캠프 신청 마감'",
+                   label_of(NOTE_LINE_CONTEXT_TEXT) == "겨울 캠프 신청 마감"))
+
+    # 4) '○○' 기관 자리표시자
+    checks.append(("v1.12-4: '○○초등학교 학부모 상담' → '학부모 상담 신청 마감'(기관 이름째 제거)",
+                   label_of(ORG_PLACEHOLDER_TEXT) == "학부모 상담 신청 마감"))
+    checks.append(("v1.12-4: 띄어 쓴 '○ 물통'은 여전히 목록 → '겨울 캠프 신청 마감'",
+                   label_of(CIRCLE_BULLET_TEXT) == "겨울 캠프 신청 마감"))
+    ics4 = tools.call_tool("export_ics_calendar", {"text": ORG_PLACEHOLDER_TEXT, "base_date": BASE, "ics": "compact"})
+    checks.append(("v1.12-4: 캘린더 일정 이름도 '학부모 상담 신청 마감'",
+                   "SUMMARY:[챙김] 학부모 상담 신청 마감" in ics4["ics"].replace("\r\n ", "")))
+
+    # 5) 회귀 — v1.11 경계사례 결과·샘플 지문·응답 길이·버전
+    checks.append(("v1.12-5: v1.11 경계사례 결과 유지(물통 → '겨울방학 방과후 신청 마감'·한 줄 → '학부모 상담 신청 마감')",
+                   label_of(BULLET_CONTEXT_TEXT) == "겨울방학 방과후 신청 마감"
+                   and label_of(SAME_LINE_CONTEXT_TEXT) == "학부모 상담 신청 마감"
+                   and label_of(SINGLE_LINE_TEXT) == "신청 마감"))
+    fps = {sid: util.short_fp(tools.run_all({"text": read(fname), "base_date": BASE})["fingerprint"])
+           for sid, fname, _l in SAMPLES}
+    checks.append(("v1.12-5: 샘플 s1~s5 지문 100% 불변(de8f9815·e75101bb·1b6a549b·1bc4ea0e·00f09493)",
+                   fps == {"s1": "de8f9815", "s2": "e75101bb", "s3": "1b6a549b",
+                           "s4": "1bc4ea0e", "s5": "00f09493"}))
+    new_docs = (PRIOR_STATEMENT_TEXT, PRIOR_LABEL_LIST_TEXT, PRIOR_EXPLAIN_TEXT, PRIOR_PLAIN_LABEL_TEXT,
+                PRIOR_REC_SKIP_TEXT, DOTTED_DATE_TEXT, COMMA_LIST_CONTEXT_TEXT, NOTE_LINE_CONTEXT_TEXT,
+                ORG_PLACEHOLDER_TEXT, CIRCLE_BULLET_TEXT)
+    sizes = [len(json.dumps(tools.call_tool("analyze_notice", {"text": t, "base_date": BASE}),
+                            ensure_ascii=False)) for t in new_docs]
+    checks.append((f"v1.12-5: 새 문서 analyze_notice도 2,000자 이하(최대 {max(sizes):,}자)",
+                   all(v <= SIZE_LIMIT for v in sizes)))
+    runs = [tools.call_tool("analyze_notice", {"text": PRIOR_REC_SKIP_TEXT, "base_date": BASE}) for _ in range(3)]
+    checks.append(("v1.12-5: 같은 입력 3회 재실행 지문 동일", len({r["fingerprint"] for r in runs}) == 1))
+    checks.append(("v1.12-6: __version__ = 1.12.0", __version__ == "1.12.0"))
+    return checks
+
+
+def v112b_checks() -> list[tuple[str, bool]]:
+    """v1.12 보완 — 시각 뒤 마침표('HH:MM.')에서 문장을 끊는다. 날짜 표기('2026. 12. 10.')는 그대로 보호."""
+    checks: list[tuple[str, bool]] = []
+
+    t = tools.call_tool("extract_deadlines", {"text": TIME_SENT_END_TEXT, "base_date": BASE})
+    events = t.get("events") or []
+    meeting = next((e for e in events if e["label"] == "학부모 상담"), None)
+    deadline = find_event(t, "마감")
+    checks.append(("v1.12-7: '학부모 상담 12/3 15:00. 신청 마감: 12/2 17:00' — 상담 시각 = 15:00(마감 17:00 혼입 없음)",
+                   bool(meeting) and meeting["when"] == "2026-12-03 15:00"))
+    checks.append(("v1.12-7: 상담 일정 이름에 시각·마감 문구가 붙지 않음('학부모 상담')",
+                   bool(meeting) and meeting["label"] == "학부모 상담"))
+    checks.append(("v1.12-7: 마감 일정 = '학부모 상담 신청 마감' · 2026-12-02 17:00 · D-1",
+                   bool(deadline) and deadline["label"] == "학부모 상담 신청 마감"
+                   and deadline["when"] == "2026-12-02 17:00" and deadline.get("d_day") == "D-1"))
+    checks.append(("v1.12-7: 마감 이름에 '15:00'·마침표 없이 '신청 마감' 한 번만",
+                   bool(deadline) and "15:00" not in deadline["label"] and "." not in deadline["label"]
+                   and deadline["label"].count("신청 마감") == 1))
+    c = tools.call_tool("build_checklist", {"text": TIME_SENT_END_TEXT, "base_date": BASE})
+    checks.append(("v1.12-7: 체크리스트에 '학부모 상담 신청 마감 확인'",
+                   "학부모 상담 신청 마감 확인" in [it["item"] for it in c["items"]]))
+    ics = tools.call_tool("export_ics_calendar", {"text": TIME_SENT_END_TEXT, "base_date": BASE, "ics": "compact"})
+    body = ics["ics"].replace("\r\n ", "")
+    checks.append(("v1.12-7: 캘린더 DTSTART 20261203T150000 · DTEND 20261203T170000 없음",
+                   "DTSTART;TZID=Asia/Seoul:20261203T150000" in body
+                   and "20261203T170000" not in body))
+
+    m = tools.call_tool("extract_deadlines", {"text": TIME_SENT_END_MEETING_TEXT, "base_date": BASE})
+    m_ev = next((e for e in m.get("events") or [] if e["when"].startswith("2026-12-05")), None)
+    checks.append(("v1.12-7: '설명회 12/5 10:00. 참석 신청 마감' — '설명회' 10:00 그대로(마감 문구 미부착)",
+                   bool(m_ev) and m_ev["label"] == "설명회" and m_ev["when"] == "2026-12-05 10:00"))
+
+    d = tools.call_tool("extract_deadlines", {"text": DOTTED_DATE_SENT_TEXT, "base_date": BASE})
+    d_deadline = find_event(d, "마감")
+    checks.append(("v1.12-7: 날짜 표기 마침표('2026. 12. 1.')는 문장 끝이 아님 — 마감 이름 '신청 마감' 그대로",
+                   bool(d_deadline) and d_deadline["label"] == "신청 마감"
+                   and d_deadline["when"] == "2026-12-10"))
+    checks.append(("v1.12-7: 기존 샘플 지문 불변(de8f9815·e75101bb·1b6a549b·1bc4ea0e·00f09493)",
+                   {sid: util.short_fp(tools.run_all({"text": read(fname), "base_date": BASE})["fingerprint"])
+                    for sid, fname, _l in SAMPLES}
+                   == {"s1": "de8f9815", "s2": "e75101bb", "s3": "1b6a549b",
+                       "s4": "1bc4ea0e", "s5": "00f09493"}))
     return checks
 
 
@@ -2227,6 +2392,14 @@ def main() -> int:
     v111_passed = sum(1 for _, ok in v111 if ok)
     all_ok &= v111_passed == len(v111)
 
+    v112 = v112_checks()
+    v112_passed = sum(1 for _, ok in v112 if ok)
+    all_ok &= v112_passed == len(v112)
+
+    v112b = v112b_checks()
+    v112b_passed = sum(1 for _, ok in v112b if ok)
+    all_ok &= v112b_passed == len(v112b)
+
     lines = lines[:6] + [
         "",
         "## 요약",
@@ -2291,6 +2464,18 @@ def main() -> int:
         "| 검증 항목 | 결과 |",
         "| --- | --- |",
     ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v111] + [
+        "",
+        f"## v1.12 마감 이름 문맥(같은 줄 앞문장·쉼표 목록·'※' 참고 줄·'○○' 기관) 검증 ({v112_passed}/{len(v112)})",
+        "",
+        "| 검증 항목 | 결과 |",
+        "| --- | --- |",
+    ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v112] + [
+        "",
+        f"## v1.12 보완 시각 뒤 마침표('HH:MM.') 문장 분리 · 날짜 표기 보호 검증 ({v112b_passed}/{len(v112b)})",
+        "",
+        "| 검증 항목 | 결과 |",
+        "| --- | --- |",
+    ] + [f"| {desc} | {'✅' if ok else '❌'} |" for desc, ok in v112b] + [
         "",
         "## 도구 응답 길이(에이전트에게 돌아가는 JSON, 글자 수)",
         "",
